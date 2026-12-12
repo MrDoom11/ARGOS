@@ -1,12 +1,10 @@
 //! Read-only bindings for the ADLX C ABI provided by the AMD display driver.
 //! https://github.com/GPUOpen-LibrariesAndSDKs/ADLX/tree/main/SDK/Include
 
-use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::mem;
 use std::ptr::{NonNull, null, null_mut};
-use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -26,7 +24,6 @@ type Terminate = unsafe extern "C" fn() -> i32;
 type ProcAddress = unsafe extern "system" fn() -> isize;
 
 const OK: i32 = 0;
-const PENDING_OPERATION: i32 = 13;
 
 #[repr(C)]
 struct RefCountedVtbl {
@@ -50,8 +47,7 @@ struct MappingVtbl {
     bdf_from_gpu: unsafe extern "system" fn(Ptr, Ptr, *mut i32, *mut i32, *mut i32) -> i32,
 }
 
-// The IADLXGPUList and IADLXGPUMetricsList prefixes have the same ABI.
-// The final field is each list's typed At method.
+// IADLXGPUList prefix through its typed At method.
 #[repr(C)]
 struct ListVtbl {
     _base: RefCountedVtbl,
@@ -84,14 +80,8 @@ struct Gpu2Vtbl {
 
 #[repr(C)]
 struct MonitoringVtbl {
-    _unused: [Slot; 5],
-    sampling_interval: Get<i32>,
-    _history_settings: [Slot; 5],
-    start_tracking: Action,
-    stop_tracking: Action,
-    _all_metrics_history: Slot,
-    gpu_metrics_history: unsafe extern "system" fn(Ptr, Ptr, i32, i32, *mut Ptr) -> i32,
-    _unused_current: [Slot; 3],
+    // Preserve the SDK's C vtable layout, including unused tracking slots.
+    _before_current_gpu_metrics: [Slot; 18],
     current_gpu_metrics: GetGpuInterface,
     _current_system_and_fps: [Slot; 2],
     supported_gpu_metrics: GetGpuInterface,
@@ -119,7 +109,7 @@ struct SharedMemorySupportVtbl {
 #[repr(C)]
 struct MetricsVtbl {
     _base: RefCountedVtbl,
-    timestamp: Get<i64>,
+    _timestamp: Slot,
     usage: Get<f64>,
     graphics_clock: Get<i32>,
     memory_clock: Get<i32>,
@@ -266,86 +256,9 @@ impl Interface<ListVtbl> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ActiveTracking {
-    users: usize,
-    interval_ms: i32,
-}
-
-struct Monitoring {
-    interface: Interface<MonitoringVtbl>,
-    active: Cell<Option<ActiveTracking>>,
-}
-
-impl Monitoring {
-    fn acquire(&self) -> Result<Tracking<'_>, String> {
-        let mut active = if let Some(active) = self.active.get() {
-            active
-        } else {
-            let interval_ms = self
-                .interface
-                .value(self.interface.methods().sampling_interval)
-                .filter(|interval| *interval > 0)
-                .ok_or_else(|| "ADLX não informou um intervalo de amostragem válido".to_string())?;
-            status(
-                unsafe { (self.interface.methods().start_tracking)(self.interface.raw()) },
-                "StartPerformanceMetricsTracking",
-            )?;
-            ActiveTracking {
-                users: 0,
-                interval_ms,
-            }
-        };
-        active.users = active
-            .users
-            .checked_add(1)
-            .ok_or_else(|| "limite de amostradores ADLX excedido".to_string())?;
-        self.active.set(Some(active));
-        Ok(Tracking {
-            monitoring: self,
-            interval_ms: active.interval_ms,
-        })
-    }
-
-    fn stop(&self) -> bool {
-        unsafe { (self.interface.methods().stop_tracking)(self.interface.raw()) == OK }
-    }
-}
-
-impl Drop for Monitoring {
-    fn drop(&mut self) {
-        if self.active.get().is_some() {
-            self.stop();
-        }
-    }
-}
-
-struct Tracking<'a> {
-    monitoring: &'a Monitoring,
-    interval_ms: i32,
-}
-
-impl Drop for Tracking<'_> {
-    fn drop(&mut self) {
-        let monitoring = self.monitoring;
-        let mut active = monitoring
-            .active
-            .get()
-            .expect("an active ADLX tracking lease");
-        active.users -= 1;
-        // ADLX tracks every GPU in one buffer. Hold one driver claim for all local samplers.
-        // A failed stop does not release the claim, so keep it for reuse or final cleanup.
-        if active.users == 0 && monitoring.stop() {
-            monitoring.active.set(None);
-        } else {
-            monitoring.active.set(Some(active));
-        }
-    }
-}
-
 pub(crate) struct Adlx {
     gpus: Interface<ListVtbl>,
-    monitoring: Monitoring,
+    monitoring: Interface<MonitoringVtbl>,
     mapping: Option<NonNull<c_void>>,
     // Drop the reference-counted interfaces before terminating/unloading ADLX.
     _session: Session,
@@ -395,10 +308,7 @@ impl Adlx {
         })?;
         Ok(Self {
             gpus,
-            monitoring: Monitoring {
-                interface: monitoring,
-                active: Cell::new(None),
-            },
+            monitoring,
             mapping: NonNull::new(mapping),
             _session: session,
         })
@@ -567,7 +477,7 @@ pub(crate) struct Device<'a> {
     gpu: Interface<GpuVtbl>,
     gpus: &'a Interface<ListVtbl>,
     index: u32,
-    monitoring: &'a Monitoring,
+    monitoring: &'a Interface<MonitoringVtbl>,
     name: String,
     persistent_id: Option<String>,
     total_vram_mib: Option<f64>,
@@ -602,8 +512,11 @@ impl<'a> Device<'a> {
     }
 
     pub(crate) fn current_sample(&self) -> Result<Sample, String> {
-        let supported = self.capabilities()?;
-        let monitoring = &self.monitoring.interface;
+        self.read_metrics(&self.capabilities()?)
+    }
+
+    fn read_metrics(&self, supported: &Capabilities) -> Result<Sample, String> {
+        let monitoring = self.monitoring;
         let metrics = Interface::get("GetCurrentGPUMetrics", |out| unsafe {
             (monitoring.methods().current_gpu_metrics)(monitoring.raw(), self.gpu.raw(), out)
         })?;
@@ -612,17 +525,14 @@ impl<'a> Device<'a> {
 
     pub(crate) fn start(self) -> Result<Sampler<'a>, String> {
         let supported = self.capabilities()?;
-        let tracking = self.monitoring.acquire()?;
         Ok(Sampler {
-            tracking,
             device: self,
             supported,
-            last_timestamp: None,
         })
     }
 
     fn capabilities(&self) -> Result<Capabilities, String> {
-        let monitoring = &self.monitoring.interface;
+        let monitoring = self.monitoring;
         let support = Interface::get("GetSupportedGPUMetrics", |out| unsafe {
             (monitoring.methods().supported_gpu_metrics)(monitoring.raw(), self.gpu.raw(), out)
         })?;
@@ -631,52 +541,18 @@ impl<'a> Device<'a> {
 }
 
 pub(crate) struct Sampler<'a> {
-    tracking: Tracking<'a>,
     device: Device<'a>,
     supported: Capabilities,
-    last_timestamp: Option<i64>,
 }
 
 impl Sampler<'_> {
-    pub(crate) fn interval(&self) -> Duration {
-        Duration::from_millis(self.tracking.interval_ms as u64)
-    }
-
     pub(crate) fn total_vram_mib(&self) -> Option<f64> {
         self.device.total_vram_mib()
     }
 
-    pub(crate) fn read(&mut self) -> Result<Option<Sample>, String> {
-        let monitoring = &self.tracking.monitoring.interface;
-        // A small lookback accommodates timer jitter without copying the whole driver history.
-        let mut history = null_mut();
-        let result = unsafe {
-            (monitoring.methods().gpu_metrics_history)(
-                monitoring.raw(),
-                self.device.gpu.raw(),
-                self.tracking.interval_ms.saturating_mul(2),
-                0,
-                &mut history,
-            )
-        };
-        if result == PENDING_OPERATION {
-            return Ok(None);
-        }
-        status(result, "GetGPUMetricsHistory")?;
-        let history: Interface<ListVtbl> = Interface::from_raw(history, "GetGPUMetricsHistory")?;
-        let mut newest = None;
-        let mut latest = self.last_timestamp;
-        for index in 0..history.size() {
-            let sample: Interface<MetricsVtbl> = history.at(index)?;
-            let timestamp = sample
-                .value(sample.methods().timestamp)
-                .ok_or_else(|| "ADLX não informou o horário da amostra".to_string())?;
-            if latest.is_none_or(|previous| timestamp > previous) {
-                newest = Some(sample);
-                latest = Some(timestamp);
-            }
-        }
-        self.last_timestamp = latest;
-        Ok(newest.map(|sample| self.supported.sample(&sample)))
+    pub(crate) fn read(&self) -> Result<Sample, String> {
+        // The monitor owns its history. Starting ADLX tracking accumulates
+        // handles in some drivers even if the app never reads that buffer.
+        self.device.read_metrics(&self.supported)
     }
 }

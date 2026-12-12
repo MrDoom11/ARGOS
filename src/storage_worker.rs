@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::storage::{self, Sample, Sampler, Volume};
+use crate::telemetry::Cadence;
 
-pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT_MS: u32 = 200;
 
@@ -21,6 +21,7 @@ pub(crate) struct Observation {
 }
 
 pub(crate) struct Batch {
+    pub(crate) interval: Duration,
     pub(crate) at: Instant,
     pub(crate) samples: Vec<Observation>,
 }
@@ -32,6 +33,7 @@ pub(crate) struct Worker {
 
 #[derive(Default)]
 struct State {
+    interval: Duration,
     selection: Selection,
     generation: u64,
     inventory: Option<Vec<Volume>>,
@@ -40,8 +42,11 @@ struct State {
 }
 
 impl Worker {
-    pub(crate) fn start(consumer: Thread) -> io::Result<Self> {
-        let state = Arc::new(Mutex::new(State::default()));
+    pub(crate) fn start(consumer: Thread, interval: Duration) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(State {
+            interval,
+            ..Default::default()
+        }));
         let worker_state = Arc::clone(&state);
         // A volume operation can block while the hardware wakes up. Keep it off
         // the dashboard's collection thread.
@@ -52,6 +57,11 @@ impl Worker {
             state,
             thread: worker,
         })
+    }
+
+    pub(crate) fn set_interval(&self, interval: Duration) {
+        self.state.lock().expect("coleta de armazenamento").interval = interval;
+        self.thread.thread().unpark();
     }
 
     pub(crate) fn set_selection(&self, selection: Selection) {
@@ -92,7 +102,10 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
     let mut active: Vec<(Volume, u8)> = Vec::new();
     let mut sampler = Sampler::open(&[]);
     let mut next_inventory = Instant::now();
-    let mut next_sample = next_inventory;
+    let mut cadence = Cadence::new(
+        next_inventory,
+        state.lock().expect("coleta de armazenamento").interval,
+    );
 
     loop {
         let mut inventory_changed = false;
@@ -117,7 +130,7 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
             next_inventory = Instant::now() + INVENTORY_INTERVAL;
         }
 
-        let (generation, selection) = {
+        let (generation, selection, interval) = {
             let state = state.lock().expect("coleta de armazenamento");
             if state.stopped {
                 return;
@@ -126,8 +139,12 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
             (
                 state.generation,
                 changed.then(|| Arc::clone(&state.selection)),
+                state.interval,
             )
         };
+        if interval != cadence.interval() {
+            cadence.set_interval(interval);
+        }
         if let Some(selection) = selection {
             selection_generation = Some(generation);
             let selected = volumes
@@ -141,7 +158,7 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
                 .collect::<Vec<_>>();
             if selected != active {
                 if active.is_empty() {
-                    next_sample = Instant::now();
+                    cadence = Cadence::new(Instant::now(), interval);
                 }
                 active = selected;
                 let selected = active
@@ -152,10 +169,10 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
             }
         }
 
-        if !active.is_empty() && Instant::now() >= next_sample {
+        if !active.is_empty() && Instant::now() >= cadence.deadline() {
             let values = sampler.sample();
             let at = Instant::now();
-            next_sample = at + SAMPLE_INTERVAL;
+            cadence.complete(at);
             let samples = active
                 .iter()
                 .zip(values)
@@ -167,7 +184,11 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
                 .collect();
             let mut state = state.lock().expect("coleta de armazenamento");
             if !state.stopped && state.generation == generation {
-                state.sample = Some(Batch { at, samples });
+                state.sample = Some(Batch {
+                    at,
+                    interval,
+                    samples,
+                });
                 drop(state);
                 consumer.unpark();
             }
@@ -176,7 +197,7 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
         let deadline = if active.is_empty() {
             next_inventory
         } else {
-            next_inventory.min(next_sample)
+            next_inventory.min(cadence.deadline())
         };
         thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
     }
@@ -185,6 +206,32 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_interval_preserves_a_completed_batch_and_its_original_timing() {
+        let initial = Duration::from_secs(1);
+        let next = Duration::from_millis(100);
+        let worker = Worker {
+            state: Arc::new(Mutex::new(State {
+                interval: initial,
+                selection: Arc::from([("volume".to_owned(), storage::READ)]),
+                generation: 7,
+                sample: Some(Batch {
+                    at: Instant::now(),
+                    interval: initial,
+                    samples: Vec::new(),
+                }),
+                ..Default::default()
+            })),
+            thread: thread::spawn(|| {}),
+        };
+        worker.set_interval(next);
+        assert_eq!(worker.take_sample().unwrap().interval, initial);
+        let state = worker.state.lock().unwrap();
+        assert_eq!(state.interval, next);
+        assert_eq!(state.generation, 7);
+        assert_eq!(state.selection[0].1, storage::READ);
+    }
 
     #[test]
     fn shutdown_waits_for_prompt_worker_cleanup() {

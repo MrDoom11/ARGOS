@@ -367,7 +367,7 @@ fn current_label(view: &SeriesView<'_>, compact: bool, scale: Scale) -> String {
         interval,
         ..
     } = view.timeline;
-    match current_reading(points, at, interval) {
+    match current_reading(points, at, interval, view.metric.confirmed_at) {
         Some(Reading::Value(value)) if value.is_finite() => {
             let mut display = value_text(value);
             display.push_str(view.metric.unit);
@@ -464,10 +464,15 @@ fn visible_points(points: &[MetricPoint], at: Instant, window: Duration) -> &[Me
     &points[start..end]
 }
 
-fn current_reading(points: &[MetricPoint], at: Instant, interval: Duration) -> Option<Reading> {
-    points
-        .last()
-        .and_then(|point| close_in_time(point.at, at, interval).then_some(point.reading))
+fn current_reading(
+    points: &[MetricPoint],
+    at: Instant,
+    interval: Duration,
+    confirmed_at: Option<Instant>,
+) -> Option<Reading> {
+    let point = points.last()?;
+    let valid_at = confirmed_at.unwrap_or(point.at).max(point.at);
+    close_in_time(valid_at, at, interval).then_some(point.reading)
 }
 
 fn close_in_time(previous: Instant, next: Instant, interval: Duration) -> bool {
@@ -932,6 +937,7 @@ mod tests {
     fn ping_legend_shows_the_address_in_compact_and_full_modes() {
         let at = Instant::now();
         let metric = MetricSnapshot {
+            confirmed_at: None,
             name: "Ping",
             address_label: None,
             remote_ip: Some("2001:db8::10".parse().unwrap()),
@@ -974,7 +980,7 @@ mod tests {
         let stats = Statistics::from_points(visible).unwrap();
         assert_eq!((stats.min, stats.max, stats.mean), (0.0, 12.0, 6.0));
         assert!(matches!(
-            current_reading(visible, at, Duration::from_secs(1)),
+            current_reading(visible, at, Duration::from_secs(1), None),
             Some(Reading::Unavailable)
         ));
     }
@@ -993,10 +999,40 @@ mod tests {
             current_reading(
                 &[point(at, Reading::Value(25.0))],
                 at + 2 * interval,
-                interval
+                interval,
+                None,
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn batched_presents_keep_the_label_only_while_collection_is_live() {
+        let origin = Instant::now();
+        let ms = |v| origin + Duration::from_millis(v);
+        let period = Duration::from_millis(200);
+        for value in [62.5, 16.0, 0.0] {
+            let points = [MetricPoint {
+                at: ms(834),
+                reading: Reading::Value(value),
+                interval: period,
+            }];
+            for poll in [1000, 1200, 1400, 1600, 1800] {
+                assert!(matches!(
+                    current_reading(&points, ms(poll), period, Some(ms(poll))),
+                    Some(Reading::Value(v)) if v == value
+                ));
+            }
+            assert!(current_reading(&points, ms(1200), period, None).is_none());
+            assert!(current_reading(&points, ms(2200), period, Some(ms(1800))).is_none());
+            assert_eq!(points[0].at, ms(834));
+            let stopped = [points[0], point(ms(2900), Reading::Pending)];
+            assert!(matches!(
+                current_reading(&stopped, ms(2900), period, None),
+                Some(Reading::Pending)
+            ));
+            assert!(!consecutive(&stopped[0], &stopped[1]));
+        }
     }
 
     #[test]

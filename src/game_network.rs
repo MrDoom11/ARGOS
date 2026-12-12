@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,6 @@ use self::etw::Trace;
 use self::icmp::IcmpRtt;
 use self::tcp::TcpRtt;
 
-pub const INTERVAL: Duration = Duration::from_secs(1);
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
 const TRACE_RETRY: Duration = Duration::from_secs(5);
 const MAX_CANDIDATES: usize = 256;
@@ -30,14 +29,15 @@ pub struct Monitor {
     worker: Option<JoinHandle<()>>,
 }
 
-#[derive(Default)]
 struct Feed {
+    consumer: thread::Thread,
     state: Mutex<FeedState>,
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct FeedState {
+    interval: Duration,
     request: Request,
     latest: Option<Observation>,
     stopped: bool,
@@ -153,9 +153,43 @@ struct Packet {
     inbound: bool,
 }
 
+impl Feed {
+    fn new(interval: Duration) -> Self {
+        Self {
+            consumer: thread::current(),
+            state: Mutex::new(FeedState {
+                interval,
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+// Notifications for a new interval must reschedule the current wait without
+// restarting discovery, cancelling a probe or sending a second probe early.
+fn wait_for_next<'a, T>(
+    changed: &Condvar,
+    mut state: MutexGuard<'a, T>,
+    started: Instant,
+    interval: impl Fn(&T) -> Option<Duration>,
+) -> MutexGuard<'a, T> {
+    while let Some(delay) = interval(&state) {
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        state = changed
+            .wait_timeout(state, remaining)
+            .expect("intervalo do ping")
+            .0;
+    }
+    state
+}
+
 impl Monitor {
-    pub fn start() -> Result<Self, String> {
-        let feed = Arc::new(Feed::default());
+    pub fn start(interval: Duration) -> Result<Self, String> {
+        let feed = Arc::new(Feed::new(interval));
         let worker_feed = Arc::clone(&feed);
         let worker = thread::Builder::new()
             .name("argos-game-network".to_owned())
@@ -165,6 +199,11 @@ impl Monitor {
             feed,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_interval(&self, interval: Duration) {
+        self.feed.state.lock().expect("intervalo do ping").interval = interval;
+        self.feed.changed.notify_one();
     }
 
     pub fn set_pid(&self, pid: Option<u32>) {
@@ -208,30 +247,29 @@ fn collect(feed: &Feed) {
                     Rtt::Pending,
                     format!("{} · aguardando medição", target.label()),
                 ));
+                feed.consumer.unpark();
             }
         });
         state = feed.state.lock().expect("alvo da latência");
         if state.stopped || state.request != request {
             continue;
         }
-        let interval = if observation.target.is_none() && matches!(observation.rtt, Rtt::Pending) {
-            DISCOVERY_INTERVAL
-        } else {
-            INTERVAL
-        };
+        let discovering = observation.target.is_none() && matches!(observation.rtt, Rtt::Pending);
         state.latest = Some(observation);
-
-        let same_request = |state: &mut FeedState| !state.stopped && state.request == request;
+        feed.consumer.unpark();
+        let same_request = |state: &FeedState| !state.stopped && state.request == request;
         state = if request.pid.is_none() {
             feed.changed
-                .wait_while(state, same_request)
+                .wait_while(state, |s| same_request(s))
                 .expect("alvo da latência")
         } else {
-            let remaining = interval.saturating_sub(started.elapsed());
-            feed.changed
-                .wait_timeout_while(state, remaining, same_request)
-                .expect("alvo da latência")
-                .0
+            wait_for_next(&feed.changed, state, started, |s| {
+                same_request(s).then_some(if discovering {
+                    s.interval.min(DISCOVERY_INTERVAL)
+                } else {
+                    s.interval
+                })
+            })
         };
     }
 }
@@ -851,7 +889,7 @@ mod tests {
     #[test]
     fn reselecting_a_pid_invalidates_its_old_observations() {
         let monitor = Monitor {
-            feed: Arc::new(Feed::default()),
+            feed: Arc::new(Feed::new(Duration::from_secs(1))),
             worker: None,
         };
         monitor.set_pid(Some(1));
@@ -860,6 +898,13 @@ mod tests {
             state.latest = Some(observation(None, Rtt::Pending, "amostra anterior"));
             state.request
         };
+        monitor.set_interval(Duration::from_millis(200));
+        {
+            let state = monitor.feed.state.lock().unwrap();
+            assert_eq!(state.interval, Duration::from_millis(200));
+            assert!(state.request == old_request);
+            assert!(state.latest.is_some());
+        }
         monitor.set_pid(Some(2));
         monitor.set_pid(Some(1));
         let new_request = monitor.feed.state.lock().unwrap().request;

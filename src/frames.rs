@@ -560,7 +560,7 @@ mod tests {
             points.iter().map(|(at, v)| (*at, v[1])).collect::<Vec<_>>(),
             [(100, Some(80.0)), (213, Some(16.0)), (325, Some(16.0))]
         );
-        assert!(batch(&mut p, 605, interval).is_empty());
+        assert!(p.measure(605, interval, |_, _| unreachable!()));
         assert!(!p.measure(2500, interval, |_, _| unreachable!()));
     }
 
