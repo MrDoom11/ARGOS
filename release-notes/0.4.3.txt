@@ -1,0 +1,7 @@
+• Quadros — FPS, intervalo entre quadros e tempo em Present() mantêm o último valor enquanto a captura segue ativa. O gráfico preserva os horários dos eventos e as pausas reais.
+
+• Intervalo de amostragem — rede, armazenamento, ping e vídeo da Radeon acompanham o intervalo escolhido no painel. Em 200 ms, cada destino de ping pode receber até cinco sondagens por segundo. Respostas lentas e limites dos drivers podem reduzir a frequência efetiva.
+
+• Radeon — a leitura direta das métricas da GPU evitou o crescimento contínuo de handles observado nos testes.
+
+• Desempenho — o histórico cresce conforme chegam as leituras. O ARGOS copia as curvas dos discos somente quando o painel solicita uma atualização.

@@ -29,6 +29,10 @@ impl Cadence {
         self.deadline = at + self.interval;
     }
 
+    pub(crate) fn last_completion(&self) -> Option<Instant> {
+        self.last_completion
+    }
+
     pub(crate) fn interval(&self) -> Duration {
         self.interval
     }
@@ -54,9 +58,19 @@ pub(crate) struct History<T> {
 impl<T> History<T> {
     pub(crate) fn new(retention: Duration, capacity: usize) -> Self {
         Self {
-            points: VecDeque::with_capacity(capacity),
+            // Do not reserve five minutes at the fastest rate for every
+            // inactive sensor. Grow in bounded steps as points arrive.
+            points: VecDeque::with_capacity(capacity.min(300)),
             retention,
             capacity,
+        }
+    }
+
+    fn reserve_point(&mut self) {
+        let len = self.points.len();
+        if len == self.points.capacity() && len < self.capacity {
+            self.points
+                .reserve_exact(len.max(1).min(self.capacity - len));
         }
     }
 
@@ -73,6 +87,7 @@ impl<T> History<T> {
         if self.points.len() == self.capacity {
             self.points.pop_front();
         }
+        self.reserve_point();
         self.points.push_back((at, value));
     }
 
@@ -97,6 +112,7 @@ impl<T> History<T> {
                     self.points.pop_front();
                     index -= 1;
                 }
+                self.reserve_point();
                 self.points.insert(index, (at, value));
             }
         }
@@ -214,6 +230,24 @@ mod tests {
 
         history.prune(start + Duration::from_secs(5));
         assert_eq!(history.len(), 0);
+    }
+
+    #[test]
+    fn growing_history_keeps_five_minutes_with_a_late_event_and_a_rate_change() {
+        let start = Instant::now();
+        let mut history = History::new(Duration::from_secs(300), 3000);
+        assert!(history.points.capacity() < 3000);
+        for tick in 0..3000 {
+            if tick != 150 {
+                history.push(start + Duration::from_millis(tick * 100), tick);
+            }
+        }
+        history.upsert(start + Duration::from_secs(15), 150);
+        assert!(history.iter().map(|(_, value)| *value).eq(0..3000));
+        history.push(start + Duration::from_millis(300_900), 3009);
+        assert_eq!(history.len(), 2991);
+        assert_eq!(*history.iter().next().unwrap().1, 10);
+        assert!(history.points.capacity() <= 3000);
     }
 
     #[test]

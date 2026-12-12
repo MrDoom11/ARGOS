@@ -23,7 +23,6 @@ pub(crate) const WRITE: u8 = 1 << 1;
 pub(crate) const ACTIVE: u8 = 1 << 2;
 pub(crate) const SPACE: u8 = 1 << 3;
 const PERFORMANCE: u8 = READ | WRITE | ACTIVE;
-const SPACE_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,7 +185,6 @@ struct VolumeSampler {
     source: Option<Device>,
     previous: Option<Counters>,
     retry_at: Option<Instant>,
-    space: Option<(Instant, Option<f64>)>,
 }
 
 impl VolumeSampler {
@@ -204,7 +202,6 @@ impl VolumeSampler {
             source: None,
             previous: None,
             retry_at: None,
-            space: None,
         }
     }
 
@@ -213,9 +210,6 @@ impl VolumeSampler {
             self.release_source();
             self.previous = None;
             self.retry_at = None;
-        }
-        if mask & SPACE == 0 {
-            self.space = None;
         }
         self.mask = mask;
     }
@@ -233,10 +227,7 @@ impl VolumeSampler {
             self.previous = current;
         }
         if self.mask & SPACE != 0 {
-            if self.space.is_none_or(|(at, _)| now >= at) {
-                self.space = Some((now + SPACE_INTERVAL, used_percent(&self.root)));
-            }
-            sample.used_percent = self.space.and_then(|(_, used)| used);
+            sample.used_percent = used_percent(&self.root);
         }
         sample
     }

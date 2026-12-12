@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use super::{Rtt, icmp::IcmpRtt};
 
 pub(crate) const MAX_TARGETS: usize = 4;
-pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 const DNS_REFRESH: Duration = Duration::from_secs(60);
 const DNS_RETRY: Duration = Duration::from_secs(10);
 const MAX_RESOLVED_ADDRESSES: usize = 8;
@@ -26,12 +25,19 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
-    pub(crate) fn start() -> Result<Self, String> {
+    pub(crate) fn start(interval: Duration) -> Result<Self, String> {
         let slots = (0..MAX_TARGETS)
-            .map(Slot::start)
+            .map(|index| Slot::start(index, interval))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| format!("Não foi possível iniciar o Ping dos endereços ({error})."))?;
         Ok(Self { slots })
+    }
+
+    pub(crate) fn set_interval(&self, interval: Duration) {
+        for slot in &self.slots {
+            slot.feed.state.lock().expect("intervalo do ping").interval = interval;
+            slot.feed.changed.notify_one();
+        }
     }
 
     pub(crate) fn set_targets(&self, targets: &[String]) {
@@ -89,9 +95,9 @@ struct Slot {
 }
 
 impl Slot {
-    fn start(index: usize) -> io::Result<Self> {
+    fn start(index: usize, interval: Duration) -> io::Result<Self> {
         let slot = Self {
-            feed: Arc::new(Feed::default()),
+            feed: Arc::new(Feed::new(interval)),
         };
         let worker = Arc::clone(&slot.feed);
         // Name resolution can block in the system resolver. The worker is signalled
@@ -110,14 +116,28 @@ impl Drop for Slot {
     }
 }
 
-#[derive(Default)]
 struct Feed {
+    consumer: thread::Thread,
     state: Mutex<State>,
     changed: Condvar,
 }
 
+impl Feed {
+    fn new(interval: Duration) -> Self {
+        Self {
+            consumer: thread::current(),
+            state: Mutex::new(State {
+                interval,
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    interval: Duration,
     address: Option<String>,
     generation: u64,
     latest: Option<Observation>,
@@ -169,12 +189,10 @@ fn collect(feed: &Feed) {
             continue;
         }
         state.latest = observation;
-        let remaining = INTERVAL.saturating_sub(sampled_at.elapsed());
-        state = feed
-            .changed
-            .wait_timeout_while(state, remaining, |state| state.is_current(generation))
-            .expect("destino do Ping")
-            .0;
+        feed.consumer.unpark();
+        state = super::wait_for_next(&feed.changed, state, sampled_at, |s| {
+            s.is_current(generation).then_some(s.interval)
+        });
     }
 }
 
@@ -362,12 +380,17 @@ mod tests {
         let monitor = Monitor {
             slots: (0..MAX_TARGETS)
                 .map(|_| Slot {
-                    feed: Arc::new(Feed::default()),
+                    feed: Arc::new(Feed::new(Duration::from_secs(1))),
                 })
                 .collect(),
         };
         monitor.set_targets(&["router".into(), "127.0.0.1".into()]);
         let first_generation = monitor.slots[0].feed.state.lock().unwrap().generation;
+        let interval = Duration::from_millis(200);
+        monitor.set_interval(interval);
+        for slot in &monitor.slots {
+            assert_eq!(slot.feed.state.lock().unwrap().interval, interval);
+        }
         monitor.set_targets(&["127.0.0.1".into(), "router".into(), "::1".into()]);
         let first = monitor.slots[0].feed.state.lock().unwrap();
         assert_eq!(first.address.as_deref(), Some("router"));
@@ -387,6 +410,33 @@ mod tests {
         let mut destination = Destination::new("127.0.0.1".into(), at);
         assert!(destination.sample(at, || false).is_none());
         assert!(destination.probe.is_none());
+    }
+
+    #[test]
+    fn shorter_interval_wakes_the_waiting_worker_without_replacing_the_target() {
+        // The unspecified literal is rejected locally. Exercise the full
+        // scheduling path without DNS, ICMP or administrator privileges.
+        let monitor = Monitor::start(Duration::from_secs(60)).unwrap();
+        monitor.set_targets(&["0.0.0.0".into()]);
+        let next = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                for observation in monitor.drain() {
+                    if matches!(observation.rtt, Rtt::Unavailable) {
+                        return observation;
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "o coletor de ping não acordou");
+                thread::park_timeout(remaining);
+            }
+        };
+        let first = next();
+        monitor.set_interval(Duration::from_millis(100));
+        let second = next();
+        assert_eq!(second.address, first.address);
+        assert!(second.timestamp > first.timestamp);
+        assert!(second.resolved_ip.is_none());
     }
 
     #[test]

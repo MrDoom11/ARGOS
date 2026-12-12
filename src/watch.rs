@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -18,7 +19,7 @@ use crate::gpu_video;
 use crate::network::{self, Interface};
 use crate::nvml::{Device as NvmlDevice, Error as NvmlError, GPM_METRICS, GpmSampler};
 use crate::storage;
-use crate::storage_worker::{self, SAMPLE_INTERVAL as STORAGE_INTERVAL};
+use crate::storage_worker;
 use crate::system::{self, SystemSampler};
 use crate::telemetry::{Cadence, History};
 
@@ -26,12 +27,9 @@ const HISTORY_WINDOW: Duration = Duration::from_secs(300);
 pub(crate) const GUI_INTERVALS_MS: [u32; 4] = [100, 200, 500, 1000];
 const FASTEST_GUI_INTERVAL: Duration = Duration::from_millis(GUI_INTERVALS_MS[0] as u64);
 const GPM_MIN_INTERVAL: Duration = Duration::from_millis(101);
-const VIDEO_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CPU_SENSOR_RETRY: Duration = Duration::from_secs(5);
 const CPU_POWER_AXIS_START: f64 = 150.0;
 const GAME_LATENCY_AXIS_START: f64 = 100.0;
-const NETWORK_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const NETWORK_RATE_INTERVAL: Duration = Duration::from_secs(1);
 const NETWORK_INVENTORY_INTERVAL: Duration = Duration::from_secs(5);
 const BITS_PER_MEGABIT: f64 = 1_000_000.0;
 const SNAPSHOT_INTERVAL: Duration = FASTEST_GUI_INTERVAL;
@@ -310,6 +308,9 @@ pub(crate) enum Reading {
 }
 
 pub(crate) struct MetricSnapshot {
+    // A live, batched source can confirm the last value without adding a
+    // sample. Only the legend may use this time, never the trace or statistics.
+    pub(crate) confirmed_at: Option<Instant>,
     pub(crate) name: &'static str,
     pub(crate) address_label: Option<Arc<str>>,
     pub(crate) remote_ip: Option<IpAddr>,
@@ -677,21 +678,12 @@ impl<const N: usize> Group<N> {
         start: Instant,
         collect: impl FnOnce() -> Frame<N>,
     ) -> Option<(Duration, Frame<N>)> {
-        self.capture_optional(start, || Some(collect()))
-    }
-
-    fn capture_optional(
-        &mut self,
-        start: Instant,
-        collect: impl FnOnce() -> Option<Frame<N>>,
-    ) -> Option<(Duration, Frame<N>)> {
         if Instant::now() < self.cadence.deadline() {
             return None;
         }
         let frame = collect();
         let captured = Instant::now();
         self.cadence.complete(captured);
-        let frame = frame?;
         self.history.push(
             captured,
             StoredFrame {
@@ -772,30 +764,39 @@ struct DashboardReadings {
     storage: Option<StorageMonitor>,
 }
 
-type StorageFrame = [Option<Reading>; STORAGE_SENSOR_COUNT];
+struct StorageFrame {
+    interval: Duration,
+    values: [Option<Reading>; STORAGE_SENSOR_COUNT],
+}
 type StorageSelection = Arc<[(String, u8)]>;
 
 struct StorageMonitor {
+    interval: Duration,
     worker: storage_worker::Worker,
     selection: StorageSelection,
     volumes: Vec<(String, Arc<str>)>,
     history: HashMap<String, History<StorageFrame>>,
-    latest: Arc<[StorageSnapshot]>,
+    latest: OnceCell<Arc<[StorageSnapshot]>>,
 }
 
 impl StorageMonitor {
-    fn start() -> Option<Self> {
+    fn start(interval: Duration) -> Option<Self> {
         Some(Self {
-            worker: storage_worker::Worker::start(thread::current()).ok()?,
+            interval,
+            worker: storage_worker::Worker::start(thread::current(), interval).ok()?,
             selection: Arc::default(),
             volumes: Vec::new(),
             history: HashMap::new(),
-            latest: Arc::default(),
+            latest: OnceCell::new(),
         })
     }
 
-    fn poll(&mut self, selection: StorageSelection) -> bool {
-        let mut changed = false;
+    fn poll(&mut self, selection: StorageSelection, interval: Duration) -> bool {
+        let mut changed = self.interval != interval;
+        if changed {
+            self.interval = interval;
+            self.worker.set_interval(interval);
+        }
         if !Arc::ptr_eq(&self.selection, &selection) {
             if self.selection != selection {
                 self.worker.set_selection(Arc::clone(&selection));
@@ -840,15 +841,25 @@ impl StorageMonitor {
                 self.history
                     .entry(observation.id)
                     .or_insert_with(|| {
-                        let capacity = HISTORY_WINDOW.as_secs() / STORAGE_INTERVAL.as_secs();
+                        let capacity = HISTORY_WINDOW
+                            .as_millis()
+                            .div_ceil(FASTEST_GUI_INTERVAL.as_millis());
                         History::new(HISTORY_WINDOW, capacity as usize)
                     })
-                    .push(batch.at, frame);
+                    .push(
+                        batch.at,
+                        StorageFrame {
+                            interval: batch.interval,
+                            values: frame,
+                        },
+                    );
                 changed = true;
             }
         }
         if changed {
-            self.latest = self.snapshot(Instant::now());
+            // Keep sampling when minimized, but only copy the disk curves
+            // when a snapshot is requested by the dashboard.
+            self.latest.take();
         }
         changed
     }
@@ -858,19 +869,25 @@ impl StorageMonitor {
             .iter()
             .map(|(id, label)| {
                 let mut metrics: Vec<_> = (0..STORAGE_SENSOR_COUNT)
-                    .map(storage_metric_template)
+                    .map(|index| {
+                        let mut metric = storage_metric_template(index);
+                        metric.interval = self.interval;
+                        metric
+                    })
                     .collect();
                 if let Some(history) = self.history.get(id) {
-                    for (captured, frame) in history.iter() {
-                        if at.saturating_duration_since(captured) >= HISTORY_WINDOW {
-                            continue;
-                        }
-                        for (metric, reading) in metrics.iter_mut().zip(frame) {
+                    let samples = history.within(at, HISTORY_WINDOW);
+                    let count = samples.len();
+                    for (captured, frame) in samples {
+                        for (metric, reading) in metrics.iter_mut().zip(&frame.values) {
                             if let Some(reading) = reading {
+                                if metric.points.is_empty() {
+                                    metric.points.reserve_exact(count);
+                                }
                                 metric.points.push(MetricPoint {
                                     at: captured,
                                     reading: *reading,
-                                    interval: STORAGE_INTERVAL,
+                                    interval: frame.interval,
                                 });
                             }
                         }
@@ -892,13 +909,14 @@ impl StorageMonitor {
 pub(crate) fn storage_metric_template(index: usize) -> MetricSnapshot {
     let (_, name, unit) = STORAGE_SENSORS[index];
     MetricSnapshot {
+        confirmed_at: None,
         name,
         address_label: None,
         remote_ip: None,
         unit,
         source: STORAGE,
         requires_admin: false,
-        interval: STORAGE_INTERVAL,
+        interval: FASTEST_GUI_INTERVAL,
         axis_max: if unit == "%" { 100.0 } else { 1.0 },
         points: Vec::new(),
     }
@@ -918,7 +936,7 @@ struct NetworkMonitor {
 }
 
 impl NetworkMonitor {
-    fn new(at: Instant) -> Self {
+    fn new(at: Instant, interval: Duration) -> Self {
         Self {
             settings: NetworkSettings::default(),
             interfaces: Arc::default(),
@@ -926,15 +944,15 @@ impl NetworkMonitor {
             inventory_failed: false,
             automatic: None,
             active: None,
-            group: Self::new_group(at),
+            group: Self::new_group(at, interval),
             rates: NetworkRates::default(),
             link_speeds_bps: [0; NETWORK_SENSORS.len()],
             status: None,
         }
     }
 
-    fn new_group(at: Instant) -> Group<{ NETWORK_SENSORS.len() }> {
-        Group::new(at, NETWORK_RATE_INTERVAL, NETWORK_RATE_INTERVAL)
+    fn new_group(at: Instant, interval: Duration) -> Group<{ NETWORK_SENSORS.len() }> {
+        Group::new(at, interval, FASTEST_GUI_INTERVAL)
     }
 
     fn collect(&mut self, at: Instant, settings: NetworkSettings) -> bool {
@@ -959,12 +977,12 @@ impl NetworkMonitor {
         let active = settings.interface.or(self.automatic);
         if self.active != active {
             self.active = active;
-            self.group = Self::new_group(at);
+            self.group = Self::new_group(at, self.group.cadence.interval());
             self.rates = NetworkRates::default();
             self.link_speeds_bps = [0; NETWORK_SENSORS.len()];
             changed = true;
         } else if settings.enabled != self.settings.enabled {
-            self.group.cadence = Cadence::new(at, NETWORK_RATE_INTERVAL);
+            self.group.cadence = Cadence::new(at, self.group.cadence.interval());
             self.rates = NetworkRates::default();
         }
         self.settings = settings;
@@ -1070,14 +1088,14 @@ struct GameLatencyMonitor {
 }
 
 impl GameLatencyMonitor {
-    fn new() -> Self {
-        let (sampler, status) = match game_network::Monitor::start() {
+    fn new(interval: Duration) -> Self {
+        let (sampler, status) = match game_network::Monitor::start(interval) {
             Ok(sampler) => (Some(sampler), "Aguardando um aplicativo em foco…".into()),
             Err(error) => (None, error),
         };
         Self {
             sampler,
-            history: PingHistory::new(Instant::now(), game_network::INTERVAL),
+            history: PingHistory::new(Instant::now(), interval),
             pid: None,
             status,
             requires_admin: false,
@@ -1088,7 +1106,7 @@ impl GameLatencyMonitor {
     fn configure(&mut self, enabled: bool, pid: Option<u32>) -> bool {
         let changed = self.enabled != enabled;
         if changed && enabled && self.sampler.is_none() {
-            *self = Self::new();
+            *self = Self::new(self.history.group.cadence.interval());
         }
         self.enabled = enabled;
         if enabled {
@@ -1100,7 +1118,7 @@ impl GameLatencyMonitor {
             // The network worker stops the trace on its own thread.
             self.set_pid(None);
             self.requires_admin = false;
-            self.history = PingHistory::new(Instant::now(), game_network::INTERVAL);
+            self.history = PingHistory::new(Instant::now(), self.history.group.cadence.interval());
         }
         changed
     }
@@ -1163,7 +1181,7 @@ impl PingHistory {
     fn new(at: Instant, interval: Duration) -> Self {
         Self {
             // Each measured point can also carry a separator before it.
-            group: Group::new(at, interval, interval / 2),
+            group: Group::new(at, interval, FASTEST_GUI_INTERVAL / 2),
             remote_ip: None,
             gap: None,
         }
@@ -1227,15 +1245,15 @@ struct CustomPingMonitor {
 }
 
 impl CustomPingMonitor {
-    fn new() -> Self {
+    fn new(interval: Duration) -> Self {
         Self {
-            sampler: custom_ping::Monitor::start(),
+            sampler: custom_ping::Monitor::start(interval),
             targets: Arc::default(),
             series: Vec::new(),
         }
     }
 
-    fn configure(&mut self, targets: Arc<[String]>, at: Instant) -> bool {
+    fn configure(&mut self, targets: Arc<[String]>, at: Instant, interval: Duration) -> bool {
         if self.targets == targets {
             return false;
         }
@@ -1249,7 +1267,7 @@ impl CustomPingMonitor {
                     .map(|index| previous.swap_remove(index))
                     .unwrap_or_else(|| CustomPingSeries {
                         address: Arc::from(address.as_str()),
-                        history: PingHistory::new(at, custom_ping::INTERVAL),
+                        history: PingHistory::new(at, interval),
                         detail: self
                             .sampler
                             .as_ref()
@@ -1303,20 +1321,12 @@ impl GpuSource<'_> {
         }
     }
 
-    fn interval(&self, requested: Duration) -> Duration {
+    fn sample(&self) -> Frame<{ GPU_SENSORS.len() }> {
         match self {
-            Self::Nvidia(_) => requested,
-            Self::Radeon(sampler) => requested.max(sampler.interval()),
-        }
-    }
-
-    fn sample(&mut self) -> Option<Frame<{ GPU_SENSORS.len() }>> {
-        match self {
-            Self::Nvidia(device) => Some(read_gpu(device).into()),
+            Self::Nvidia(device) => read_gpu(device).into(),
             Self::Radeon(sampler) => match sampler.read() {
-                Ok(Some(sample)) => Some(read_radeon(sample, sampler.total_vram_mib()).into()),
-                Ok(None) => None,
-                Err(_) => Some([Reading::Failed; GPU_SENSORS.len()].into()),
+                Ok(sample) => read_radeon(sample, sampler.total_vram_mib()).into(),
+                Err(_) => [Reading::Failed; GPU_SENSORS.len()].into(),
             },
         }
     }
@@ -1339,10 +1349,25 @@ struct VideoMonitor {
 }
 
 impl VideoMonitor {
+    fn interval(requested: Duration, mask: Option<u32>) -> Duration {
+        // PDH exposes engines on first use. Keep discovery cheap while no
+        // video graph is bound. The CLI (no mask) always requests all engines.
+        const VIDEO_MASK: u32 = ((1 << GPU_VIDEO_SENSORS.len()) - 1) << GPU_VIDEO_START;
+        if mask.is_some_and(|bits| bits & VIDEO_MASK == 0) {
+            requested.max(Duration::from_secs(1))
+        } else {
+            requested
+        }
+    }
+
     fn capture(
         &mut self,
         start: Instant,
+        interval: Duration,
     ) -> Option<(Duration, Frame<{ GPU_VIDEO_SENSORS.len() }>)> {
+        if self.group.cadence.interval() != interval {
+            self.group.cadence.set_interval(interval);
+        }
         self.group.capture(start, || {
             let sample = self
                 .source
@@ -1374,24 +1399,20 @@ impl<'a> GpuMonitor<'a> {
                 let luid = device.adapter_luid();
                 let source = GpuSource::Radeon(device.start()?);
                 let video_source = luid.and_then(gpu_video::Sampler::open);
-                let video_interval = options.gpu_interval.max(VIDEO_MIN_INTERVAL);
+                let video_interval = options.gpu_interval;
                 let video = VideoMonitor {
                     source: video_source,
                     group: Group::new(
                         Instant::now() + video_interval,
                         video_interval,
-                        fastest(options.gpu_interval).max(VIDEO_MIN_INTERVAL),
+                        fastest(options.gpu_interval),
                     ),
                 };
                 (source, Some(video))
             }
         };
         let limits = AxisLimits::detect(Some(&source));
-        let group = Group::new(
-            now,
-            source.interval(options.gpu_interval),
-            source.interval(fastest(options.gpu_interval)),
-        );
+        let group = Group::new(now, options.gpu_interval, fastest(options.gpu_interval));
         let gpm = matches!(source, GpuSource::Nvidia(_)).then(|| {
             Group::new(
                 now,
@@ -1412,17 +1433,9 @@ impl<'a> GpuMonitor<'a> {
     }
 
     fn set_interval(&mut self, interval: Duration, gpm_interval: Duration) {
-        self.group
-            .cadence
-            .set_interval(self.source.interval(interval));
+        self.group.cadence.set_interval(interval);
         if let Some(gpm) = &mut self.gpm {
             gpm.cadence.set_interval(gpm_interval);
-        }
-        if let Some(video) = &mut self.video {
-            video
-                .group
-                .cadence
-                .set_interval(interval.max(VIDEO_MIN_INTERVAL));
         }
     }
 }
@@ -1651,8 +1664,8 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         cpu: window
             .as_ref()
             .map(|_| CpuMonitor::new(start, options.system_interval)),
-        network: window.map(|_| NetworkMonitor::new(start)),
-        storage: window.and_then(|_| StorageMonitor::start()),
+        network: window.map(|_| NetworkMonitor::new(start, options.system_interval)),
+        storage: window.and_then(|_| StorageMonitor::start(options.system_interval)),
         ..Default::default()
     };
     let mut skipped_updates = 0;
@@ -1673,6 +1686,23 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 options.system_interval = interval;
                 options.gpm_interval = interval.max(GPM_MIN_INTERVAL);
                 system.cadence.set_interval(interval);
+                if let Some(latency) = &mut dashboard.game_latency {
+                    latency.history.group.cadence.set_interval(interval);
+                    if let Some(sampler) = &latency.sampler {
+                        sampler.set_interval(interval);
+                    }
+                }
+                if let Some(ping) = &mut dashboard.custom_ping {
+                    for series in &mut ping.series {
+                        series.history.group.cadence.set_interval(interval);
+                    }
+                    if let Ok(sampler) = &ping.sampler {
+                        sampler.set_interval(interval);
+                    }
+                }
+                if let Some(network) = &mut dashboard.network {
+                    network.group.cadence.set_interval(interval);
+                }
                 for gpu in &mut gpus {
                     gpu.set_interval(interval, options.gpm_interval);
                 }
@@ -1712,7 +1742,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 snapshot_pending |= frames.collect();
             }
             if latency_enabled && dashboard.game_latency.is_none() {
-                dashboard.game_latency = Some(GameLatencyMonitor::new());
+                dashboard.game_latency = Some(GameLatencyMonitor::new(interval));
                 snapshot_pending = true;
             }
             if let Some(latency) = &mut dashboard.game_latency {
@@ -1721,10 +1751,10 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
             let ping_targets = feed.custom_ping_targets();
             if dashboard.custom_ping.is_none() && !ping_targets.is_empty() {
-                dashboard.custom_ping = Some(CustomPingMonitor::new());
+                dashboard.custom_ping = Some(CustomPingMonitor::new(interval));
             }
             if let Some(custom_ping) = &mut dashboard.custom_ping {
-                snapshot_pending |= custom_ping.configure(ping_targets, Instant::now());
+                snapshot_pending |= custom_ping.configure(ping_targets, Instant::now(), interval);
                 snapshot_pending |= custom_ping.poll();
             }
             if let Some(network) = &mut dashboard.network {
@@ -1739,7 +1769,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                     .storage_selection
                     .lock()
                     .map_or_else(|_| Arc::default(), |selection| Arc::clone(&selection));
-                snapshot_pending |= storage.poll(selection);
+                snapshot_pending |= storage.poll(selection, interval);
             }
         }
         if let Some((elapsed, frame)) =
@@ -1752,9 +1782,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
         }
         for gpu in &mut gpus {
-            if let Some((elapsed, frame)) =
-                gpu.group.capture_optional(start, || gpu.source.sample())
-            {
+            if let Some((elapsed, frame)) = gpu.group.capture(start, || gpu.source.sample()) {
                 if let Some(sender) = console {
                     publish(
                         sender,
@@ -1781,7 +1809,13 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 }
             }
             if let Some(video) = &mut gpu.video
-                && let Some((elapsed, frame)) = video.capture(start)
+                && let Some((elapsed, frame)) = video.capture(
+                    start,
+                    VideoMonitor::interval(
+                        options.gpu_interval,
+                        window.map(|_| dashboard.gpu_history_mask),
+                    ),
+                )
             {
                 if let Some(sender) = console {
                     publish(
@@ -1822,17 +1856,6 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         }
         if let Some(network) = &dashboard.network {
             next = next.min(network.next_deadline());
-        }
-        if dashboard
-            .game_latency
-            .as_ref()
-            .is_some_and(|latency| latency.enabled && latency.sampler.is_some())
-            || dashboard
-                .custom_ping
-                .as_ref()
-                .is_some_and(|ping| !ping.targets.is_empty() && ping.sampler.is_ok())
-        {
-            next = next.min(Instant::now() + NETWORK_POLL_INTERVAL);
         }
         if cpu_metrics.any()
             && let Some(cpu) = &dashboard.cpu
@@ -1929,6 +1952,9 @@ fn build_snapshot(
     if let Some(frames) = frames {
         for metric in &mut metrics[FRAME_SENSOR_START..CPU_TEMPERATURE_INDEX] {
             metric.requires_admin = frames.requires_admin;
+            if frames.pending_status.is_none() {
+                metric.confirmed_at = frames.group.cadence.last_completion();
+            }
             if let Some(reading) = frames.pending_status {
                 metric.points.push(MetricPoint {
                     at,
@@ -1981,7 +2007,7 @@ fn build_snapshot(
         latency.map(|latency| latency.history.group.series(u32::MAX)),
         &GAME_LATENCY_SENSORS,
         GAME_NETWORK,
-        game_network::INTERVAL,
+        interval,
         axis_limits,
     );
     if let Some(latency) = latency {
@@ -1997,7 +2023,7 @@ fn build_snapshot(
         None,
         &CUSTOM_PING_SENSORS,
         CUSTOM_NETWORK,
-        custom_ping::INTERVAL,
+        interval,
         axis_limits,
     );
     let mut custom_ping_metrics = Vec::new();
@@ -2010,7 +2036,7 @@ fn build_snapshot(
                 Some(series.history.group.series(u32::MAX)),
                 &CUSTOM_PING_SENSORS,
                 CUSTOM_NETWORK,
-                custom_ping::INTERVAL,
+                interval,
                 axis_limits,
             );
             let metric = custom_ping_metrics.last_mut().expect("curva de ping");
@@ -2030,7 +2056,7 @@ fn build_snapshot(
             .map(|network| network.group.series(u32::MAX)),
         &NETWORK_SENSORS,
         NETWORK,
-        NETWORK_RATE_INTERVAL,
+        interval,
         axis_limits,
     );
     if let Some(network) = network.filter(|network| network.settings.enabled) {
@@ -2075,7 +2101,9 @@ fn build_snapshot(
         storage: dashboard
             .storage
             .as_ref()
-            .map_or_else(Arc::default, |storage| Arc::clone(&storage.latest)),
+            .map_or_else(Arc::default, |storage| {
+                Arc::clone(storage.latest.get_or_init(|| storage.snapshot(at)))
+            }),
     })
 }
 
@@ -2151,9 +2179,7 @@ fn gpu_metrics(
     );
     let video = gpu.and_then(|gpu| gpu.video.as_ref());
     let video_group = video.map(|video| &video.group);
-    let video_interval = video_group.map_or(interval.max(VIDEO_MIN_INTERVAL), |group| {
-        group.cadence.interval()
-    });
+    let video_interval = video_group.map_or(interval, |group| group.cadence.interval());
     append_metrics(
         &mut metrics,
         at,
@@ -2194,6 +2220,7 @@ fn append_metrics<const N: usize>(
 ) {
     let start = metrics.len();
     metrics.extend(sensors.iter().map(|&(_, name, unit, axis)| MetricSnapshot {
+        confirmed_at: None,
         name,
         address_label: None,
         remote_ip: None,
@@ -2644,14 +2671,14 @@ mod tests {
     #[test]
     fn network_chart_limits_follow_each_direction_of_the_current_link() {
         let now = Instant::now();
-        let system = Group::new(now, NETWORK_RATE_INTERVAL, NETWORK_RATE_INTERVAL);
-        let mut network = NetworkMonitor::new(now);
+        let system = Group::new(now, Duration::from_secs(1), Duration::from_secs(1));
+        let mut network = NetworkMonitor::new(now, Duration::from_secs(1));
         network.settings.enabled = true;
         network.group.history.push(
             now,
             StoredFrame {
                 frame: [Reading::Value(141.0), Reading::Value(13.0)].into(),
-                interval: NETWORK_RATE_INTERVAL,
+                interval: Duration::from_secs(1),
             },
         );
         let mut dashboard = DashboardReadings {
@@ -2689,18 +2716,26 @@ mod tests {
         };
         let local = "127.0.0.1".to_owned();
         let router = "192.0.2.1".to_owned();
-        assert!(ping.configure(Arc::from([local.clone(), router.clone()]), start));
+        assert!(ping.configure(
+            Arc::from([local.clone(), router.clone()]),
+            start,
+            Duration::from_secs(1)
+        ));
         ping.series[0].history.record(
             start,
             Some(IpAddr::from([127, 0, 0, 1])),
             Reading::Value(0.0),
         );
-        assert!(ping.configure(Arc::from([router.clone(), local.clone()]), start));
+        assert!(ping.configure(
+            Arc::from([router.clone(), local.clone()]),
+            start,
+            Duration::from_secs(1)
+        ));
         let dashboard = DashboardReadings {
             custom_ping: Some(ping),
             ..Default::default()
         };
-        let system = Group::new(start, custom_ping::INTERVAL, custom_ping::INTERVAL);
+        let system = Group::new(start, Duration::from_secs(1), Duration::from_secs(1));
         let snapshot = build_snapshot(start, "", &system, &[], &dashboard, &FALLBACK_AXES);
         let [first, second] = snapshot.custom_ping_metrics.as_slice() else {
             panic!("cada endereço deve ter sua própria curva");
@@ -2718,7 +2753,7 @@ mod tests {
         let second = Some(IpAddr::from([192, 0, 2, 2]));
         let mut latency = GameLatencyMonitor {
             sampler: None,
-            history: PingHistory::new(start, game_network::INTERVAL),
+            history: PingHistory::new(start, Duration::from_secs(1)),
             pid: Some(1),
             status: String::new(),
             requires_admin: false,
@@ -2737,7 +2772,7 @@ mod tests {
             game_latency: Some(latency),
             ..Default::default()
         };
-        let system = Group::new(start, game_network::INTERVAL, game_network::INTERVAL);
+        let system = Group::new(start, Duration::from_secs(1), Duration::from_secs(1));
         let waiting = start + Duration::from_secs(100);
         let snapshot = build_snapshot(waiting, "", &system, &[], &dashboard, &FALLBACK_AXES);
         let metric = &snapshot.metrics[GAME_LATENCY_INDEX];
@@ -2787,7 +2822,7 @@ mod tests {
     #[test]
     fn disabling_game_ping_keeps_the_worker_and_removes_its_readings() {
         let start = Instant::now();
-        let mut latency = GameLatencyMonitor::new();
+        let mut latency = GameLatencyMonitor::new(Duration::from_secs(1));
         latency.pid = Some(1);
         latency.history.record(
             start,
@@ -2799,7 +2834,7 @@ mod tests {
             game_latency: Some(latency),
             ..Default::default()
         };
-        let system = Group::new(start, game_network::INTERVAL, game_network::INTERVAL);
+        let system = Group::new(start, Duration::from_secs(1), Duration::from_secs(1));
         let latency = dashboard.game_latency.as_mut().unwrap();
         assert!(latency.configure(false, Some(1)));
         assert!(latency.sampler.is_some());
@@ -2932,8 +2967,8 @@ mod tests {
     fn snapshot_keeps_sensor_order_and_preserves_only_the_live_history() {
         let start = Instant::now();
         let now = start + HISTORY_WINDOW;
-        let interval = Duration::from_secs(1);
-        let prior_interval = Duration::from_millis(200);
+        let interval = Duration::from_millis(200);
+        let prior_interval = Duration::from_secs(1);
         let mut system = Group::new(start, interval, FASTEST_GUI_INTERVAL);
         system.history.push(
             start,
@@ -2996,7 +3031,10 @@ mod tests {
         let latency = &snapshot.metrics[GAME_LATENCY_INDEX];
         assert_eq!(latency.name, "Ping");
         assert!(latency.remote_ip.is_none());
-        assert_eq!(latency.interval, game_network::INTERVAL);
+        assert_eq!(latency.interval, interval);
+        for metric in &snapshot.metrics[CUSTOM_PING_INDEX..=NETWORK_UPLOAD_INDEX] {
+            assert_eq!(metric.interval, interval);
+        }
         assert!(latency.points.is_empty());
         let mut keys = std::collections::HashSet::new();
         assert_eq!(sensor_catalog().count(), snapshot.metrics.len());
@@ -3092,6 +3130,21 @@ mod tests {
             read_radeon(with_used, Some(512.0))[4],
             Reading::Value(384.0)
         ));
+    }
+
+    #[test]
+    fn radeon_video_follows_active_graphs_and_cli_at_every_interval() {
+        for millis in GUI_INTERVALS_MS {
+            let interval = Duration::from_millis(millis.into());
+            assert_eq!(VideoMonitor::interval(interval, None), interval);
+            assert_eq!(
+                VideoMonitor::interval(interval, Some(1)),
+                Duration::from_secs(1)
+            );
+            for idx in GPU_VIDEO_START..CPU_USAGE_INDEX {
+                assert_eq!(VideoMonitor::interval(interval, Some(1 << idx)), interval);
+            }
+        }
     }
 
     #[test]

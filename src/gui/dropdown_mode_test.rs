@@ -677,6 +677,7 @@ fn test_snapshot() -> Snapshot {
         notice: String::new(),
         metrics: (0..=NETWORK_UPLOAD_INDEX)
             .map(|_| MetricSnapshot {
+                confirmed_at: None,
                 name: "Métrica de teste",
                 address_label: None,
                 remote_ip: None,
