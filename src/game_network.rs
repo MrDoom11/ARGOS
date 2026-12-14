@@ -53,6 +53,7 @@ pub struct Observation {
     pub timestamp: Instant,
     pub target: Option<Target>,
     pub rtt: Rtt,
+    pub quality: [Option<f64>; 2],
     pub detail: String,
     pub(crate) requires_admin: bool,
 }
@@ -78,7 +79,9 @@ impl fmt::Display for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Rtt {
+    Timeout,
     Pending,
     Unavailable,
     Milliseconds(f64),
@@ -233,13 +236,15 @@ impl Drop for Monitor {
 
 fn collect(feed: &Feed) {
     let mut worker = Worker::new();
+    let mut quality = Quality::default();
+    let mut source = None;
     let mut state = feed.state.lock().expect("alvo da latência");
     while !state.stopped {
         let request = state.request;
         drop(state);
 
         let started = Instant::now();
-        let observation = worker.sample(started, request, |target| {
+        let mut observation = worker.sample(started, request, |target| {
             let mut state = feed.state.lock().expect("alvo da latência");
             if !state.stopped && state.request == request {
                 state.latest = Some(observation(
@@ -254,6 +259,17 @@ fn collect(feed: &Feed) {
         if state.stopped || state.request != request {
             continue;
         }
+        let new_source = observation.target.map(|target| (request, target));
+        if source != new_source {
+            source = new_source;
+            quality = Quality::default();
+        }
+        observation.quality = quality.record(
+            observation.rtt,
+            observation
+                .target
+                .is_some_and(|t| t.transport == Transport::Udp),
+        );
         let discovering = observation.target.is_none() && matches!(observation.rtt, Rtt::Pending);
         state.latest = Some(observation);
         feed.consumer.unpark();
@@ -379,6 +395,11 @@ impl Worker {
         let prefix = format!("{} · {source}", target.label());
         match result {
             Ok(Some(rtt_ms)) => observation(Some(target), Rtt::Milliseconds(rtt_ms), prefix),
+            Ok(None) if target.transport == Transport::Udp => observation(
+                Some(target),
+                Rtt::Timeout,
+                format!("{prefix} · sem resposta"),
+            ),
             Ok(None) => observation(
                 Some(target),
                 Rtt::Pending,
@@ -456,9 +477,69 @@ fn observation(target: Option<Target>, rtt: Rtt, detail: impl Into<String>) -> O
         timestamp: Instant::now(),
         target,
         rtt,
+        quality: [None; 2],
         detail: detail.into(),
         requires_admin: false,
     }
+}
+
+// Compute before the latest-sample mailbox, so a slow UI cannot hide a timeout.
+#[derive(Default)]
+struct Quality {
+    attempts: std::collections::VecDeque<Option<f64>>,
+}
+
+impl Quality {
+    fn record(&mut self, rtt: Rtt, icmp: bool) -> [Option<f64>; 2] {
+        let sample = match rtt {
+            Rtt::Milliseconds(ms) if ms.is_finite() && ms >= 0.0 => Some(ms),
+            Rtt::Timeout if icmp => None,
+            _ => return [None; 2],
+        };
+        if self.attempts.len() == 30 {
+            self.attempts.pop_front();
+        }
+        self.attempts.push_back(sample);
+        let mut last: Option<f64> = None;
+        let mut changes = 0;
+        let mut total = 0.0;
+        let mut lost = 0;
+        for &value in &self.attempts {
+            if value.is_none() {
+                lost += 1;
+            }
+            if let (Some(a), Some(b)) = (last, value) {
+                total += (a - b).abs();
+                changes += 1;
+            }
+            last = value;
+        }
+        [
+            (changes > 0 && sample.is_some()).then(|| total / f64::from(changes)),
+            icmp.then(|| 100.0 * f64::from(lost) / self.attempts.len() as f64),
+        ]
+    }
+}
+
+#[test]
+fn quality_counts_only_timeouts_and_never_invents_tcp_loss() {
+    let mut q = Quality::default();
+    assert_eq!(q.record(Rtt::Pending, true), [None, None]);
+    assert_eq!(q.record(Rtt::Milliseconds(0.0), true), [None, Some(0.0)]);
+    assert_eq!(q.record(Rtt::Unavailable, true), [None, None]);
+    assert_eq!(
+        q.record(Rtt::Milliseconds(6.0), true),
+        [Some(6.0), Some(0.0)]
+    );
+    assert_eq!(q.record(Rtt::Timeout, true), [None, Some(100.0 / 3.0)]);
+    for _ in 0..30 {
+        q.record(Rtt::Milliseconds(4.0), true);
+    }
+    assert_eq!(
+        q.record(Rtt::Milliseconds(4.0), true),
+        [Some(0.0), Some(0.0)]
+    );
+    assert_eq!(q.record(Rtt::Milliseconds(4.0), false), [Some(0.0), None]);
 }
 
 enum Measurement {

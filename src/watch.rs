@@ -36,7 +36,7 @@ const SNAPSHOT_INTERVAL: Duration = FASTEST_GUI_INTERVAL;
 const BYTES_PER_MIB: f64 = 1_048_576.0;
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 const PERCENT_AXIS: Axis = Axis::Fixed(100.0);
-const GPU_SENSORS: [Sensor; 12] = [
+const GPU_SENSORS: [Sensor; 16] = [
     (
         "gpu-temperature",
         "Temperatura da GPU",
@@ -79,6 +79,20 @@ const GPU_SENSORS: [Sensor; 12] = [
         " MiB",
         Axis::SharedMemory,
     ),
+    (
+        "gpu-power-cap",
+        "Limite de potência da GPU",
+        "",
+        Axis::Fixed(1.0),
+    ),
+    (
+        "gpu-thermal-cap",
+        "Limite térmico da GPU",
+        "",
+        Axis::Fixed(1.0),
+    ),
+    ("gpu-pcie-rx", "PCIe RX", " MiB/s", Axis::Fixed(1.0)),
+    ("gpu-pcie-tx", "PCIe TX", " MiB/s", Axis::Fixed(1.0)),
 ];
 const GPU_VIDEO_SENSORS: [Sensor; 3] = [
     (
@@ -100,11 +114,24 @@ const GPU_VIDEO_SENSORS: [Sensor; 3] = [
         PERCENT_AXIS,
     ),
 ];
-const SYSTEM_SENSORS: [Sensor; 4] = [
+const SYSTEM_SENSORS: [Sensor; 7] = [
     ("cpu-usage", "Uso da CPU", "%", PERCENT_AXIS),
     ("ram-used", "RAM usada", " GiB", Axis::Ram),
     ("ram-total", "RAM total", " GiB", Axis::Ram),
     ("ram-available", "RAM disponível", " GiB", Axis::Ram),
+    (
+        "cpu-busiest",
+        "Núcleo lógico mais ocupado",
+        "%",
+        PERCENT_AXIS,
+    ),
+    (
+        "cpu-thermal-cap",
+        "Limite térmico da CPU (Windows)",
+        "",
+        Axis::Fixed(1.0),
+    ),
+    ("whea-events", "Erros WHEA", " eventos", Axis::Fixed(1.0)),
 ];
 const FRAME_SENSORS: [Sensor; frames::SENSOR_COUNT] = [
     (
@@ -122,6 +149,18 @@ const FRAME_SENSORS: [Sensor; frames::SENSOR_COUNT] = [
     (
         "present-cpu-wait",
         "Tempo em Present() (pico)",
+        " ms",
+        Axis::Fixed(100.0),
+    ),
+    (
+        "present-low",
+        "FPS 1% Low (10 s)",
+        " FPS",
+        Axis::Fixed(DEFAULT_FPS_CEILING as f64),
+    ),
+    (
+        "gpu-busy",
+        "GPU Busy (por quadro)",
         " ms",
         Axis::Fixed(100.0),
     ),
@@ -156,27 +195,47 @@ const NETWORK_SENSORS: [Sensor; 2] = [
     ("network-download", "Download", " Mbps", Axis::Fixed(1.0)),
     ("network-upload", "Upload", " Mbps", Axis::Fixed(1.0)),
 ];
-pub(crate) const STORAGE_SENSOR_COUNT: usize = 4;
+const GAME_QUALITY: [Sensor; 2] = [
+    ("game-jitter", "Jitter do jogo", " ms", Axis::Fixed(10.0)),
+    ("game-loss", "Perda ICMP do jogo", "%", PERCENT_AXIS),
+];
+const CUSTOM_QUALITY: [Sensor; 2] = [
+    ("custom-jitter", "Jitter ICMP", " ms", Axis::Fixed(10.0)),
+    ("custom-loss", "Perda ICMP", "%", PERCENT_AXIS),
+];
+pub(crate) const STORAGE_SENSOR_COUNT: usize = 6;
 pub(crate) const STORAGE_SENSORS: [(&str, &str, &str); STORAGE_SENSOR_COUNT] = [
     ("storage-read", "Leitura", " MiB/s"),
     ("storage-write", "Escrita", " MiB/s"),
     ("storage-activity", "Atividade", "%"),
     ("storage-space", "Espaço ocupado", "%"),
+    ("storage-read-ms", "Latência de leitura", " ms"),
+    ("storage-write-ms", "Latência de escrita", " ms"),
 ];
 const STORAGE_METRIC_BITS: [u8; STORAGE_SENSOR_COUNT] = [
     storage::READ,
     storage::WRITE,
     storage::ACTIVE,
     storage::SPACE,
+    storage::READ_LATENCY,
+    storage::WRITE_LATENCY,
 ];
 const GPM_COUNT: usize = GPM_METRICS.len();
 const NVIDIA_MEDIA_FIRST: usize = 9;
-const GPU_SHARED_MEMORY_INDEX: usize = GPU_SENSORS.len() - 1;
+const GPU_SHARED_MEMORY_INDEX: usize = 11;
+pub(crate) const GPU_LIMIT_START: usize = GPU_SHARED_MEMORY_INDEX + 1;
+pub(crate) const PCIE_RX: usize = GPU_LIMIT_START + 2;
+pub(crate) const PCIE_TX: usize = PCIE_RX + 1;
 pub(crate) const GPU_ACTIVITY_INDEX: usize = 5;
 const GPU_VIDEO_START: usize = GPU_SENSORS.len() + GPM_COUNT;
 pub(crate) const CPU_USAGE_INDEX: usize = GPU_VIDEO_START + GPU_VIDEO_SENSORS.len();
 pub(crate) const RAM_USED_INDEX: usize = CPU_USAGE_INDEX + 1;
 pub(crate) const FRAME_SENSOR_START: usize = CPU_USAGE_INDEX + SYSTEM_SENSORS.len();
+pub(crate) const BUSIEST_INDEX: usize = CPU_USAGE_INDEX + 4;
+pub(crate) const THERMAL_INDEX: usize = BUSIEST_INDEX + 1;
+pub(crate) const WHEA_INDEX: usize = BUSIEST_INDEX + 2;
+pub(crate) const LOW_INDEX: usize = FRAME_SENSOR_START + 3;
+pub(crate) const GPU_BUSY_INDEX: usize = FRAME_SENSOR_START + 4;
 pub(crate) const DEFAULT_FPS_CEILING: u16 = 360;
 pub(crate) const CPU_TEMPERATURE_INDEX: usize = FRAME_SENSOR_START + FRAME_SENSORS.len();
 pub(crate) const CPU_POWER_INDEX: usize = CPU_TEMPERATURE_INDEX + 1;
@@ -184,6 +243,11 @@ pub(crate) const GAME_LATENCY_INDEX: usize = CPU_TEMPERATURE_INDEX + CPU_SENSORS
 pub(crate) const CUSTOM_PING_INDEX: usize = GAME_LATENCY_INDEX + GAME_LATENCY_SENSORS.len();
 pub(crate) const NETWORK_DOWNLOAD_INDEX: usize = CUSTOM_PING_INDEX + CUSTOM_PING_SENSORS.len();
 pub(crate) const NETWORK_UPLOAD_INDEX: usize = NETWORK_DOWNLOAD_INDEX + 1;
+pub(crate) const GAME_JITTER: usize = NETWORK_UPLOAD_INDEX + 1;
+pub(crate) const GAME_LOSS: usize = GAME_JITTER + 1;
+pub(crate) const CUSTOM_JITTER: usize = GAME_LOSS + 1;
+pub(crate) const CUSTOM_LOSS: usize = CUSTOM_JITTER + 1;
+pub(crate) const CUSTOM_METRICS: [usize; 3] = [CUSTOM_PING_INDEX, CUSTOM_JITTER, CUSTOM_LOSS];
 const GPU: &str = "GPU / NVML";
 const RADEON: &str = "GPU / AMD ADLX";
 const GPM: &str = "GPM / NVML";
@@ -296,6 +360,8 @@ pub(crate) fn sensor_catalog() -> impl Iterator<Item = (&'static str, &'static s
         .chain(GAME_LATENCY_SENSORS)
         .chain(CUSTOM_PING_SENSORS)
         .chain(NETWORK_SENSORS)
+        .chain(GAME_QUALITY)
+        .chain(CUSTOM_QUALITY)
         .map(|(key, _, unit, _)| (key, unit))
 }
 
@@ -342,6 +408,7 @@ pub(crate) struct Snapshot {
     pub(crate) cpu_power_status: Option<String>,
     pub(crate) game_latency_status: Option<String>,
     pub(crate) custom_ping_metrics: Vec<MetricSnapshot>,
+    pub(crate) custom_quality: [Vec<MetricSnapshot>; 2],
     pub(crate) custom_ping_status: Vec<String>,
     pub(crate) network_interfaces: Arc<[Interface]>,
     pub(crate) network_interface: Option<u128>,
@@ -408,6 +475,7 @@ struct WindowFeed {
     gpu_selections: Mutex<Vec<Selection>>,
     frame_target: Mutex<FrameTarget>,
     cpu_metrics: AtomicU8,
+    diagnostics: AtomicU8,
     game_latency_enabled: AtomicBool,
     custom_ping_targets: Mutex<Arc<[String]>>,
     network_settings: Mutex<NetworkSettings>,
@@ -485,6 +553,7 @@ impl Monitor {
             gpu_selections: Mutex::new(gpus),
             frame_target: Mutex::default(),
             cpu_metrics: AtomicU8::new(cpu_metrics.bits()),
+            diagnostics: AtomicU8::new(0),
             game_latency_enabled: AtomicBool::new(false),
             custom_ping_targets: Mutex::default(),
             network_settings: Mutex::default(),
@@ -494,6 +563,24 @@ impl Monitor {
             feed,
             stopped: Arc::new(AtomicBool::new(false)),
             worker: None,
+        }
+    }
+
+    pub(crate) fn set_diagnostics(&self, active: impl Fn(usize) -> bool) {
+        let mask = [
+            BUSIEST_INDEX,
+            THERMAL_INDEX,
+            WHEA_INDEX,
+            GPU_BUSY_INDEX,
+            LOW_INDEX,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |mask, (bit, index)| {
+            mask | (u8::from(active(index)) << bit)
+        });
+        if self.feed.diagnostics.swap(mask, Ordering::Relaxed) != mask {
+            self.wake();
         }
     }
 
@@ -830,6 +917,8 @@ impl StorageMonitor {
                         .map(|value| value / BYTES_PER_MIB),
                     sample.active_percent,
                     sample.used_percent,
+                    sample.read_ms,
+                    sample.write_ms,
                 ];
                 let frame = std::array::from_fn(|index| {
                     (mask & STORAGE_METRIC_BITS[index] != 0).then(|| {
@@ -892,7 +981,7 @@ impl StorageMonitor {
                             }
                         }
                     }
-                    for metric in &mut metrics[..2] {
+                    for metric in metrics.iter_mut().filter(|m| m.unit != "%") {
                         expand_axis_to_peak(metric);
                     }
                 }
@@ -1130,6 +1219,7 @@ impl GameLatencyMonitor {
         self.pid = pid;
         self.requires_admin = false;
         self.history.remote_ip = None;
+        self.history.record_quality(Instant::now(), [None; 2]);
         if let Some(sampler) = &self.sampler {
             sampler.set_pid(pid);
             self.history.gap = Some(Reading::Pending);
@@ -1150,6 +1240,8 @@ impl GameLatencyMonitor {
         let Some(observation) = sampler.try_recv() else {
             return false;
         };
+        self.history
+            .record_quality(observation.timestamp, observation.quality);
         self.history.record(
             observation.timestamp,
             observation.target.map(game_network::Target::remote_ip),
@@ -1165,7 +1257,7 @@ impl From<game_network::Rtt> for Reading {
     fn from(rtt: game_network::Rtt) -> Self {
         match rtt {
             game_network::Rtt::Pending => Self::Pending,
-            game_network::Rtt::Unavailable => Self::Unavailable,
+            game_network::Rtt::Timeout | game_network::Rtt::Unavailable => Self::Unavailable,
             game_network::Rtt::Milliseconds(value) => Self::Value(value),
         }
     }
@@ -1173,6 +1265,7 @@ impl From<game_network::Rtt> for Reading {
 
 struct PingHistory {
     group: Group<1>,
+    quality: Group<2>,
     remote_ip: Option<IpAddr>,
     gap: Option<Reading>,
 }
@@ -1182,9 +1275,23 @@ impl PingHistory {
         Self {
             // Each measured point can also carry a separator before it.
             group: Group::new(at, interval, FASTEST_GUI_INTERVAL / 2),
+            quality: Group::new(at, interval, FASTEST_GUI_INTERVAL),
             remote_ip: None,
             gap: None,
         }
+    }
+
+    fn record_quality(&mut self, at: Instant, values: [Option<f64>; 2]) {
+        let interval = self.group.cadence.interval();
+        self.quality.history.push(
+            at,
+            StoredFrame {
+                frame: values
+                    .map(|v| v.map_or(Reading::Unavailable, Reading::Value))
+                    .into(),
+                interval,
+            },
+        );
     }
 
     fn record(&mut self, at: Instant, remote_ip: Option<IpAddr>, reading: Reading) {
@@ -1295,6 +1402,9 @@ impl CustomPingMonitor {
                 .iter_mut()
                 .find(|series| series.address.as_ref() == observation.address)
             {
+                series
+                    .history
+                    .record_quality(observation.timestamp, observation.quality);
                 series.history.record(
                     observation.timestamp,
                     observation.resolved_ip,
@@ -1321,9 +1431,9 @@ impl GpuSource<'_> {
         }
     }
 
-    fn sample(&self) -> Frame<{ GPU_SENSORS.len() }> {
+    fn sample(&self, mask: u32) -> Frame<{ GPU_SENSORS.len() }> {
         match self {
-            Self::Nvidia(device) => read_gpu(device).into(),
+            Self::Nvidia(device) => read_gpu(device, mask).into(),
             Self::Radeon(sampler) => match sampler.read() {
                 Ok(sample) => read_radeon(sample, sampler.total_vram_mib()).into(),
                 Err(_) => [Reading::Failed; GPU_SENSORS.len()].into(),
@@ -1533,15 +1643,23 @@ impl FrameMonitor {
     }
 
     fn collect(&mut self) -> bool {
-        if Instant::now() < self.group.cadence.deadline() {
+        let now = Instant::now();
+        self.sampler.prepare(now, &self.group.cadence);
+        if now < self.group.cadence.deadline() {
             return false;
         }
         let interval = self.group.cadence.interval();
         let history = &mut self.group.history;
         let sample = self.sampler.sample(interval, |at, values| {
-            let frame = values
-                .map(|v| v.map_or(Reading::Pending, Reading::Value))
-                .into();
+            let frame = std::array::from_fn(|index| {
+                let missing = if FRAME_SENSOR_START + index == GPU_BUSY_INDEX {
+                    Reading::Unavailable
+                } else {
+                    Reading::Pending
+                };
+                values[index].map_or(missing, Reading::Value)
+            })
+            .into();
             history.upsert(at, StoredFrame { frame, interval });
         });
         let now = Instant::now();
@@ -1658,6 +1776,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         fastest(options.system_interval),
     );
     let mut system_source = SystemSampler::default();
+    let mut whea = crate::whea::Counter::default();
     let mut dashboard = DashboardReadings {
         gpu_devices: Arc::from(inventory.devices()),
         gpu_selections: selections,
@@ -1673,6 +1792,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
     let mut snapshot_pending = true;
 
     while !stopped.load(Ordering::Relaxed) && end.is_none_or(|end| Instant::now() < end) {
+        let diagnostics = window.map_or(7, |feed| feed.diagnostics.load(Ordering::Relaxed));
         if let Some(feed) = window {
             let mask = feed.gpu_history_mask.load(Ordering::Relaxed);
             if dashboard.gpu_history_mask != mask {
@@ -1739,6 +1859,9 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 snapshot_pending = true;
             }
             if let Some(frames) = &mut dashboard.frames {
+                frames
+                    .sampler
+                    .configure(diagnostics & 8 != 0, diagnostics & 16 != 0);
                 snapshot_pending |= frames.collect();
             }
             if latency_enabled && dashboard.game_latency.is_none() {
@@ -1772,9 +1895,9 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 snapshot_pending |= storage.poll(selection, interval);
             }
         }
-        if let Some((elapsed, frame)) =
-            system.capture(start, || read_system(&mut system_source).into())
-        {
+        if let Some((elapsed, frame)) = system.capture(start, || {
+            read_system(&mut system_source, &mut whea, diagnostics).into()
+        }) {
             if let Some(sender) = console {
                 publish(sender, Update::System(elapsed, frame), &mut skipped_updates);
             } else {
@@ -1782,7 +1905,10 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
         }
         for gpu in &mut gpus {
-            if let Some((elapsed, frame)) = gpu.group.capture(start, || gpu.source.sample()) {
+            if let Some((elapsed, frame)) = gpu.group.capture(start, || {
+                gpu.source
+                    .sample(window.map_or(u32::MAX, |_| dashboard.gpu_history_mask))
+            }) {
                 if let Some(sender) = console {
                     publish(
                         sender,
@@ -1852,7 +1978,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
         }
         if let Some(frames) = &dashboard.frames {
-            next = next.min(frames.group.cadence.deadline());
+            next = next.min(frames.sampler.next_deadline(&frames.group.cadence));
         }
         if let Some(network) = &dashboard.network {
             next = next.min(network.next_deadline());
@@ -1965,7 +2091,9 @@ fn build_snapshot(
         }
     }
     for metric in &mut metrics[FRAME_SENSOR_START + 1..CPU_TEMPERATURE_INDEX] {
-        expand_axis_to_peak(metric);
+        if metric.unit == " ms" {
+            expand_axis_to_peak(metric);
+        }
     }
     let cpu = dashboard.cpu.as_ref();
     append_metrics(
@@ -2028,6 +2156,7 @@ fn build_snapshot(
     );
     let mut custom_ping_metrics = Vec::new();
     let mut custom_ping_status = Vec::new();
+    let mut custom_quality: [Vec<MetricSnapshot>; 2] = Default::default();
     if let Some(ping) = &dashboard.custom_ping {
         for series in &ping.series {
             append_metrics(
@@ -2044,6 +2173,23 @@ fn build_snapshot(
             series
                 .history
                 .update_metric(metric, at, ping.sampler.is_ok());
+            let mut quality = Vec::with_capacity(2);
+            append_metrics(
+                &mut quality,
+                at,
+                Some(series.history.quality.series(u32::MAX)),
+                &CUSTOM_QUALITY,
+                CUSTOM_NETWORK,
+                interval,
+                axis_limits,
+            );
+            for (i, mut metric) in quality.into_iter().enumerate() {
+                metric.address_label = Some(Arc::clone(&series.address));
+                if i == 0 {
+                    expand_axis_to_peak(&mut metric);
+                }
+                custom_quality[i].push(metric);
+            }
             custom_ping_status.push(format!("{} · {}", series.address, series.detail));
         }
     }
@@ -2072,7 +2218,33 @@ fn build_snapshot(
             expand_axis_to_peak(metric);
         }
     }
+    append_metrics(
+        &mut metrics,
+        at,
+        latency.map(|m| m.history.quality.series(u32::MAX)),
+        &GAME_QUALITY,
+        GAME_NETWORK,
+        interval,
+        axis_limits,
+    );
+    if let Some(latency) = latency {
+        for metric in &mut metrics[GAME_JITTER..=GAME_LOSS] {
+            metric.requires_admin = latency.requires_admin;
+            metric.remote_ip = latency.history.remote_ip;
+        }
+        expand_axis_to_peak(&mut metrics[GAME_JITTER]);
+    }
+    append_metrics(
+        &mut metrics,
+        at,
+        None,
+        &CUSTOM_QUALITY,
+        CUSTOM_NETWORK,
+        interval,
+        axis_limits,
+    );
     Arc::new(Snapshot {
+        custom_quality,
         at,
         notice: notice.into(),
         metrics,
@@ -2206,6 +2378,9 @@ fn gpu_metrics(
             });
         }
     }
+    for metric in &mut metrics[PCIE_RX..=PCIE_TX] {
+        expand_axis_to_peak(metric);
+    }
     metrics
 }
 
@@ -2237,6 +2412,19 @@ fn append_metrics<const N: usize>(
     let samples = selection.group.history.within(now, HISTORY_WINDOW);
     for (index, metric) in metrics[start..].iter_mut().enumerate() {
         if selection.mask & (1 << index) != 0 {
+            // Discrete states and the WHEA counter never draw curves.
+            if matches!(metric.unit, "" | " eventos") {
+                if let Some((at, sample)) = selection.group.history.iter().next_back()
+                    && now.saturating_duration_since(at) < HISTORY_WINDOW
+                {
+                    metric.points.push(MetricPoint {
+                        at,
+                        reading: sample.frame.values[index],
+                        interval: sample.interval,
+                    });
+                }
+                continue;
+            }
             metric
                 .points
                 .extend(samples.clone().map(|(at, sample)| MetricPoint {
@@ -2315,7 +2503,28 @@ fn publish(sender: &SyncSender<Update>, update: Update, skipped_updates: &mut u6
     }
 }
 
-fn read_gpu(device: &NvmlDevice<'_>) -> [Reading; GPU_SENSORS.len()] {
+fn gpu_limit(masks: Option<(u64, u64)>, reasons: u64) -> Reading {
+    match masks {
+        Some((supported, active)) if supported & reasons != 0 => {
+            Reading::Value(f64::from(active & supported & reasons != 0))
+        }
+        _ => Reading::Unavailable,
+    }
+}
+
+fn read_gpu(device: &NvmlDevice<'_>, mask: u32) -> [Reading; GPU_SENSORS.len()] {
+    let limits = if mask & (3 << GPU_LIMIT_START) != 0 {
+        device.clock_limits().ok()
+    } else {
+        None
+    };
+    let pcie = |index| {
+        if mask & (1u32 << index) != 0 {
+            nvml_value(device.pcie_mib(index == PCIE_RX))
+        } else {
+            Reading::Pending
+        }
+    };
     let [used, total, free] = nvml_values(device.memory(), |memory| {
         [
             memory.used as f64 / BYTES_PER_MIB,
@@ -2351,6 +2560,11 @@ fn read_gpu(device: &NvmlDevice<'_>) -> [Reading; GPU_SENSORS.len()] {
                 .map(|usage| f64::from(usage.percent)),
         ),
         Reading::Unavailable,
+        // SW power cap / HW power brake, then SW / HW thermal slowdown.
+        gpu_limit(limits, 0x04 | 0x80),
+        gpu_limit(limits, 0x20 | 0x40),
+        pcie(PCIE_RX),
+        pcie(PCIE_TX),
     ]
 }
 
@@ -2376,6 +2590,10 @@ fn read_radeon(sample: adlx::Sample, total: Option<f64>) -> [Reading; GPU_SENSOR
         Reading::Unavailable,
         Reading::Unavailable,
         value(sample.shared_memory_mib),
+        Reading::Unavailable,
+        Reading::Unavailable,
+        Reading::Unavailable,
+        Reading::Unavailable,
     ]
 }
 
@@ -2435,7 +2653,11 @@ impl<'a> GpmSource<'a> {
     }
 }
 
-fn read_system(sampler: &mut SystemSampler) -> [Reading; SYSTEM_SENSORS.len()] {
+fn read_system(
+    sampler: &mut SystemSampler,
+    whea: &mut crate::whea::Counter,
+    diagnostics: u8,
+) -> [Reading; SYSTEM_SENSORS.len()] {
     let cpu = match sampler.cpu_usage() {
         Ok(Some(value)) => Reading::Value(value),
         Ok(None) => Reading::Pending,
@@ -2450,7 +2672,22 @@ fn read_system(sampler: &mut SystemSampler) -> [Reading; SYSTEM_SENSORS.len()] {
         ],
         Err(_) => [Reading::Failed; 3],
     };
-    [cpu, used, total, available]
+    let peak = sampler.busiest_core(diagnostics & 1 != 0);
+    let thermal = (diagnostics & 2 != 0)
+        .then(|| sampler.thermal_limit())
+        .flatten();
+    let count = whea.sample(diagnostics & 4 != 0);
+    [
+        cpu,
+        used,
+        total,
+        available,
+        peak.map_or(Reading::Unavailable, Reading::Value),
+        thermal.map_or(Reading::Unavailable, |value| {
+            Reading::Value(f64::from(value))
+        }),
+        count.map_or(Reading::Unavailable, |value| Reading::Value(value as f64)),
+    ]
 }
 
 fn read_cpu_metric(result: io::Result<Option<f64>>, status: &mut Option<String>) -> Reading {
@@ -2553,7 +2790,11 @@ fn report_updates(receiver: &Receiver<Update>) -> io::Result<()> {
 fn source_has_metric(source: &str, index: usize) -> bool {
     match source {
         GPU => index != GPU_SHARED_MEMORY_INDEX,
-        RADEON => !(NVIDIA_MEDIA_FIRST..GPU_SHARED_MEMORY_INDEX).contains(&index),
+        RADEON => {
+            index < NVIDIA_MEDIA_FIRST
+                || index == GPU_SHARED_MEMORY_INDEX
+                || index >= GPU_SENSORS.len()
+        }
         _ => true,
     }
 }
@@ -2579,6 +2820,10 @@ fn report_frame<const N: usize>(
         }
         write!(out, " | {label}: ")?;
         match value {
+            Reading::Value(value) if unit.is_empty() => {
+                write!(out, "{}", if value == 1.0 { "ativo" } else { "inativo" })?
+            }
+            Reading::Value(value) if *unit == " eventos" => write!(out, "{value:.0}{unit}")?,
             Reading::Value(value) => write!(out, "{value:.2}{unit}")?,
             Reading::Pending => write!(out, "aguardando amostra")?,
             Reading::Unavailable => write!(out, "indisponível")?,
@@ -2945,7 +3190,7 @@ mod tests {
         let all = snapshot(u32::MAX);
         assert_eq!(
             all.iter().map(|m| m.points.len()).sum::<usize>(),
-            n as usize * GPU_SENSORS.len()
+            n as usize * (GPU_SENSORS.len() - 2) + 2
         );
         for index in [0, GPU_SENSORS.len() - 1] {
             let selected = snapshot(1 << index);
@@ -2985,6 +3230,9 @@ mod tests {
                     Reading::Failed,
                     Reading::Value(32.0),
                     Reading::Value(20.0),
+                    Reading::Unavailable,
+                    Reading::Unavailable,
+                    Reading::Unavailable,
                 ]
                 .into(),
                 interval: prior_interval,
@@ -3004,10 +3252,7 @@ mod tests {
             &DashboardReadings::default(),
             &limits,
         );
-        assert_eq!(
-            snapshot.metrics.len(),
-            NETWORK_DOWNLOAD_INDEX + NETWORK_SENSORS.len()
-        );
+        assert_eq!(snapshot.metrics.len(), CUSTOM_LOSS + 1);
         assert_eq!(snapshot.frame_target, FrameTarget::Foreground);
         assert_eq!(
             snapshot.frame_status,
@@ -3064,7 +3309,7 @@ mod tests {
             }]
         ));
         assert_eq!(snapshot.metrics[CPU_USAGE_INDEX].interval, interval);
-        let ram_available = &snapshot.metrics[FRAME_SENSOR_START - 1];
+        let ram_available = &snapshot.metrics[BUSIEST_INDEX - 1];
         assert_eq!(ram_available.name, "RAM disponível");
         assert_eq!(ram_available.unit, " GiB");
         assert!(matches!(
@@ -3087,7 +3332,7 @@ mod tests {
                 .all(|metric| metric.axis_max == 100.0)
         );
         assert!(
-            snapshot.metrics[RAM_USED_INDEX..FRAME_SENSOR_START]
+            snapshot.metrics[RAM_USED_INDEX..BUSIEST_INDEX]
                 .iter()
                 .all(|metric| metric.axis_max == limits.ram)
         );
@@ -3145,6 +3390,81 @@ mod tests {
                 assert_eq!(VideoMonitor::interval(interval, Some(1 << idx)), interval);
             }
         }
+    }
+
+    #[test]
+    fn gpu_reasons_use_supported_bits_and_separate_thermal_and_power() {
+        assert!(matches!(gpu_limit(None, 4), Reading::Unavailable));
+        assert!(matches!(
+            gpu_limit(Some((4, 0)), 0x60),
+            Reading::Unavailable
+        ));
+        assert!(matches!(
+            gpu_limit(Some((0x64, 4)), 0x60),
+            Reading::Value(0.0)
+        ));
+        assert!(matches!(
+            gpu_limit(Some((0x64, 4)), 0x84),
+            Reading::Value(1.0)
+        ));
+        assert!(matches!(
+            gpu_limit(Some((0x64, 0x20)), 0x60),
+            Reading::Value(1.0)
+        ));
+    }
+
+    #[test]
+    #[ignore = "manual Windows hardware and permissions diagnostic"]
+    fn live_diagnostics() {
+        let monitor = Monitor::start(Vec::new(), 200, CpuMetrics::default()).unwrap();
+        monitor.set_diagnostics(|_| true);
+        monitor.set_frame_target(FrameTarget::Process(std::process::id()));
+        monitor.set_custom_ping_targets(&["127.0.0.1".into()]);
+        let mut volumes = false;
+        let mut peak = false;
+        for i in 0..25 {
+            thread::sleep(Duration::from_millis(200));
+            let Some(s) = monitor.snapshot() else {
+                continue;
+            };
+            if !volumes && !s.storage.is_empty() {
+                monitor.set_storage_selection(
+                    s.storage
+                        .iter()
+                        .map(|device| {
+                            (
+                                device.id.clone(),
+                                storage::READ_LATENCY | storage::WRITE_LATENCY,
+                            )
+                        })
+                        .collect(),
+                );
+                volumes = true;
+            }
+            let last = |m: &MetricSnapshot| {
+                m.points.iter().rev().find_map(|p| match p.reading {
+                    Reading::Value(v) => Some(v),
+                    _ => None,
+                })
+            };
+            peak |= last(&s.metrics[BUSIEST_INDEX]).is_some();
+            if i == 24 {
+                eprintln!(
+                    "ETW {:?}, volumes {}, ICMP {:?}",
+                    s.frame_status,
+                    s.storage.len(),
+                    s.custom_ping_status
+                );
+                for m in s.metrics[BUSIEST_INDEX..FRAME_SENSOR_START]
+                    .iter()
+                    .chain(s.custom_quality.iter().flatten())
+                    .chain(s.storage.iter().flat_map(|device| &device.metrics[4..]))
+                {
+                    eprintln!("{} · {:?}", m.name, last(m));
+                }
+            }
+        }
+        assert!(peak);
     }
 
     #[test]

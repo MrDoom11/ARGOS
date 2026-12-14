@@ -13,8 +13,9 @@ use self::etw::{Capture, PresentEvent, PresentKind, Runtime};
 pub(crate) use self::process::{
     Process, Target as ProcessTarget, foreground_pid, process_name, visible_processes,
 };
+use crate::telemetry::Cadence;
 
-pub(crate) const SENSOR_COUNT: usize = 3;
+pub(crate) const SENSOR_COUNT: usize = 5;
 const MAX_PENDING: usize = 64;
 const MAX_STREAMS: usize = 16;
 const MAX_TIMINGS: usize = 2048;
@@ -84,8 +85,42 @@ pub(crate) struct FrameSampler {
 
 struct ActiveCapture {
     capture: Capture,
+    delivery: Delivery,
     presents: Presents,
     clock: (u64, Instant),
+}
+
+// ETW's automatic timer cannot express subsecond intervals. Give the consumer
+// one Windows timer tick of headroom before reading its queue. The collector
+// remains free to sample other sensors in that time.
+const FLUSH_LEAD: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct Delivery {
+    requested_for: Option<Instant>,
+    retry_at: Option<Instant>,
+}
+
+impl Delivery {
+    fn flush_at(&self, cadence: &Cadence) -> Option<Instant> {
+        let deadline = cadence.deadline();
+        if cadence.interval() >= Duration::from_secs(1)
+            || cadence.last_completion().is_none()
+            || self.requested_for == Some(deadline)
+        {
+            return None;
+        }
+        let at = deadline - FLUSH_LEAD.min(cadence.interval() / 2);
+        self.retry_at.is_none_or(|retry| at >= retry).then_some(at)
+    }
+
+    fn prepare(&mut self, now: Instant, cadence: &Cadence, flush: impl FnOnce() -> bool) {
+        if self.flush_at(cadence).is_some_and(|at| now >= at) {
+            self.requested_for = Some(cadence.deadline());
+            // A failed flush must not discard events or stop automatic delivery.
+            self.retry_at = (!flush()).then(|| now + CAPTURE_RETRY);
+        }
+    }
 }
 
 impl FrameSampler {
@@ -102,6 +137,32 @@ impl FrameSampler {
             target,
             capture,
             retry_at,
+        }
+    }
+
+    pub(crate) fn configure(&mut self, gpu: bool, low: bool) {
+        if let Ok(active) = &mut self.capture {
+            active.capture.configure_gpu(gpu);
+            active.presents.low_enabled = low;
+            if !gpu {
+                active.presents.busy.clear();
+            }
+        }
+    }
+
+    pub(crate) fn next_deadline(&self, cadence: &Cadence) -> Instant {
+        self.capture
+            .as_ref()
+            .ok()
+            .and_then(|active| active.delivery.flush_at(cadence))
+            .unwrap_or_else(|| cadence.deadline())
+    }
+
+    pub(crate) fn prepare(&mut self, now: Instant, cadence: &Cadence) {
+        if let Ok(active) = &mut self.capture {
+            active
+                .delivery
+                .prepare(now, cadence, || active.capture.flush());
         }
     }
 
@@ -167,6 +228,7 @@ impl ActiveCapture {
         let presents = Presents::new(capture.ticks_per_second());
         Ok(Self {
             capture,
+            delivery: Delivery::default(),
             presents,
             clock: (counter()?, Instant::now()),
         })
@@ -187,6 +249,12 @@ impl ActiveCapture {
                     return Err(CaptureFailure::Retryable(CAPTURE_ENDED));
                 }
             }
+        }
+        if self
+            .capture
+            .drain_gpu(|start, end| add_span(&mut self.presents.busy, start, end))
+        {
+            self.presents.busy.clear();
         }
         lost |= self.capture.take_loss();
         if lost {
@@ -237,10 +305,54 @@ struct Timing {
 type Stream = (Runtime, u64);
 
 struct PeakWindow {
+    boundary: u64,
     start: u64,
     width: u64,
     interval: Option<u64>,
     wait: u64,
+    busy_ticks: u64,
+    frames: u32,
+}
+
+// The intervals are delivered in completion order. Union overlapping engines so
+// parallel GPU work cannot count the same wall-clock time twice.
+fn add_span(spans: &mut VecDeque<(u64, u64)>, mut start: u64, end: u64) {
+    if start >= end || spans.back().is_some_and(|&(_, last)| end < last) {
+        return;
+    }
+    while let Some(&(a, b)) = spans.back() {
+        if b < start {
+            break;
+        }
+        start = start.min(a);
+        spans.pop_back();
+    }
+    if spans.len() == 32768 {
+        spans.pop_front();
+    }
+    spans.push_back((start, end));
+}
+
+fn overlap(spans: &mut VecDeque<(u64, u64)>, start: u64, end: u64) -> u64 {
+    while spans.front().is_some_and(|&(_, b)| b <= start) {
+        spans.pop_front();
+    }
+    spans
+        .iter()
+        .take_while(|&&(a, _)| a < end)
+        .map(|&(a, b)| end.min(b).saturating_sub(start.max(a)))
+        .sum()
+}
+
+// Reciprocal of the mean duration of the slowest 1%, not an average of FPS samples.
+fn low_fps(deltas: &mut [u64], frequency: u64) -> Option<f64> {
+    if deltas.len() < 100 {
+        return None;
+    }
+    let n = deltas.len().div_ceil(100);
+    deltas.select_nth_unstable_by(n - 1, |a, b| b.cmp(a));
+    let total: u64 = deltas[..n].iter().sum();
+    (total > 0).then(|| n as f64 * frequency as f64 / total as f64)
 }
 
 struct Presents {
@@ -250,6 +362,9 @@ struct Presents {
     selected: Option<Stream>,
     consumed: Option<(u64, u64)>,
     peak_window: Option<PeakWindow>,
+    busy: VecDeque<(u64, u64)>,
+    low_enabled: bool,
+    deltas: Vec<u64>,
 }
 
 impl Presents {
@@ -261,11 +376,16 @@ impl Presents {
             selected: None,
             consumed: None,
             peak_window: None,
+            busy: VecDeque::new(),
+            low_enabled: false,
+            deltas: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.busy.clear();
+        self.deltas.clear();
         self.streams.clear();
         self.selected = None;
         self.consumed = None;
@@ -321,7 +441,12 @@ impl Presents {
         } else {
             None
         };
-        if timings.len() == MAX_TIMINGS {
+        let capacity = if self.low_enabled && self.selected == Some(stream) {
+            16384
+        } else {
+            MAX_TIMINGS
+        };
+        while timings.len() >= capacity {
             timings.pop_front();
         }
         timings.push_back(Timing {
@@ -339,10 +464,12 @@ impl Presents {
     ) -> bool {
         // Allow for ETW delivery latency and keep the preceding second for rolling FPS.
         let oldest = now.saturating_sub(2 * self.frequency);
-        self.streams.retain(|_, timings| {
+        let extended = self.low_enabled.then_some(self.selected).flatten();
+        self.streams.retain(|stream, timings| {
+            let retention = if extended == Some(*stream) { 10 } else { 1 };
             while timings
                 .front()
-                .is_some_and(|frame| frame.stop < oldest.saturating_sub(self.frequency))
+                .is_some_and(|frame| frame.stop < oldest.saturating_sub(retention * self.frequency))
             {
                 timings.pop_front();
             }
@@ -407,26 +534,64 @@ impl Presents {
             if self
                 .peak_window
                 .as_ref()
-                .is_none_or(|w| w.width != width || f.stop - w.start >= width)
+                .is_none_or(|w| w.width != width || f.stop - w.boundary >= width)
             {
+                // Align subsequent buckets to the original cadence, even if the
+                // first Present in each bucket lands a few milliseconds late.
+                // Keep the actual event time for the plotted point and skip gaps.
+                let boundary = self
+                    .peak_window
+                    .as_ref()
+                    .filter(|w| w.width == width)
+                    .map_or(f.stop, |w| f.stop - (f.stop - w.boundary) % width);
                 self.peak_window = Some(PeakWindow {
+                    boundary,
                     start: f.stop,
                     width,
                     interval: None,
                     wait: 0,
+                    busy_ticks: 0,
+                    frames: 0,
                 });
             }
             let window = self.peak_window.as_mut().expect("janela de apresentações");
             window.interval = window.interval.max(f.interval);
             window.wait = window.wait.max(f.stop - f.start);
+            if let Some(delta) = f.interval {
+                window.busy_ticks += overlap(&mut self.busy, f.start - delta, f.start);
+                window.frames += 1;
+            }
             if timings
                 .get(i + 1)
-                .is_none_or(|next| next.stop - window.start >= width)
+                .is_none_or(|next| next.stop - window.boundary >= width)
             {
                 let fps = (count > 0).then(|| count as f64 * 1000.0 / to_ms(sum));
+                let low = if self.low_enabled {
+                    self.deltas.clear();
+                    let since = f.start.saturating_sub(10 * self.frequency);
+                    self.deltas.extend(
+                        timings
+                            .range(..=i)
+                            .rev()
+                            .take_while(|t| t.start >= since)
+                            .filter_map(|t| t.interval)
+                            .take_while(|&dt| dt < 2 * self.frequency),
+                    );
+                    low_fps(&mut self.deltas, self.frequency)
+                } else {
+                    None
+                };
+                let gpu = (window.busy_ticks > 0 && window.frames > 0)
+                    .then(|| to_ms(window.busy_ticks) / f64::from(window.frames));
                 emit(
                     window.start,
-                    [fps, window.interval.map(to_ms), Some(to_ms(window.wait))],
+                    [
+                        fps,
+                        window.interval.map(to_ms),
+                        Some(to_ms(window.wait)),
+                        low,
+                        gpu,
+                    ],
                 );
             }
             self.consumed = Some((f.stop, f.start));
@@ -542,13 +707,131 @@ mod tests {
     }
 
     #[test]
+    fn low_fps_uses_slowest_raw_frames_and_does_not_mix_swap_chains() {
+        assert_eq!(low_fps(&mut [10; 99], 1000), None);
+        let mut p = Presents::new(1000);
+        p.low_enabled = true;
+        let mut at = 0;
+        for frame in 0..=200 {
+            at += match frame {
+                2 => 60,
+                3 => 40,
+                _ => 10,
+            };
+            present(&mut p, 1, 10, at, 0);
+        }
+        let points = batch(&mut p, at, ONE_SECOND);
+        assert_eq!(points.last().unwrap().1[3], Some(20.0));
+        p.clear();
+        present(&mut p, 1, 11, at + 1, 0);
+        assert_eq!(batch(&mut p, at + 2, ONE_SECOND)[0].1[3], None);
+    }
+
+    #[test]
+    fn busy_tracks_only_occupied_time_between_presents() {
+        let mut p = Presents::new(1000);
+        add_span(&mut p.busy, 95, 104);
+        add_span(&mut p.busy, 102, 107);
+        add_span(&mut p.busy, 109, 111);
+        for at in [100, 110, 120] {
+            present(&mut p, 1, 10, at, 0);
+        }
+        assert_eq!(batch(&mut p, 130, ONE_SECOND)[0].1[4], Some(4.5));
+    }
+
+    #[test]
+    fn delivery_requests_one_buffer_per_fast_refresh_and_follows_interval_changes() {
+        let t0 = Instant::now();
+        let mut cadence = Cadence::new(t0, ONE_SECOND);
+        let mut delivery = Delivery::default();
+        assert!(delivery.flush_at(&cadence).is_none());
+        cadence.complete(t0);
+        for ms in [1000, 200, 100, 500, 1000, 200] {
+            let interval = Duration::from_millis(ms);
+            cadence.set_interval(interval);
+            let deadline = cadence.deadline();
+            if ms == 1000 {
+                assert!(delivery.flush_at(&cadence).is_none());
+                delivery.prepare(deadline, &cadence, || unreachable!());
+            } else {
+                let due = delivery.flush_at(&cadence).unwrap();
+                assert!(due < deadline && due > deadline - interval);
+                delivery.prepare(due - Duration::from_millis(1), &cadence, || unreachable!());
+                let mut calls = 0;
+                delivery.prepare(due, &cadence, || {
+                    calls += 1;
+                    true
+                });
+                assert_eq!(calls, 1);
+                assert!(delivery.flush_at(&cadence).is_none());
+                delivery.prepare(deadline, &cadence, || unreachable!());
+            }
+            cadence.complete(deadline);
+        }
+    }
+
+    #[test]
+    fn failed_flush_keeps_automatic_delivery_and_retries_with_backoff() {
+        let t0 = Instant::now();
+        let mut cadence = Cadence::new(t0, Duration::from_millis(200));
+        let mut delivery = Delivery::default();
+        cadence.complete(t0);
+        let late = cadence.deadline() + Duration::from_millis(5);
+        delivery.prepare(late, &cadence, || false);
+        cadence.complete(late);
+        assert!(delivery.flush_at(&cadence).is_none());
+        cadence.complete(late + CAPTURE_RETRY);
+        let due = delivery.flush_at(&cadence).unwrap();
+        delivery.prepare(due, &cadence, || true);
+        cadence.complete(cadence.deadline());
+        assert!(delivery.flush_at(&cadence).is_some());
+    }
+
+    #[test]
+    fn fresh_present_readings_follow_the_panel_without_accumulating_frame_delay() {
+        // A 31 ms frame does not divide the sampling period. Resetting the
+        // bucket clock to the first frame inside each period would drift.
+        for ms in [100, 200, 500, 1000] {
+            let interval = Duration::from_millis(ms);
+            let mut p = Presents::new(1000);
+            p.low_enabled = true;
+            let mut next = 1;
+            for i in 1..=6000 / ms {
+                let now = i * ms;
+                // The sampling boundary may also deliver the final frame of
+                // the previous bucket. It updates the existing history entry.
+                while next + 2 <= now {
+                    add_span(&mut p.busy, next, next + 3);
+                    present(&mut p, 1, 10, next, 2);
+                    next += 31;
+                }
+                let points = batch(&mut p, now, interval);
+                assert!((1..=2).contains(&points.len()));
+                let &(at, values) = points.last().unwrap();
+                assert!(((i - 1) * ms + 3..i * ms + 3).contains(&at));
+                if points.len() == 2 {
+                    assert!(i > 1 && ((i - 2) * ms + 3..(i - 1) * ms + 3).contains(&points[0].0));
+                }
+                assert_eq!(values[0], Some(1000.0 / 31.0));
+                assert_eq!(values[1], Some(31.0));
+                assert_eq!(values[2], Some(2.0));
+                if now > 3200 {
+                    assert_eq!(values[3], Some(1000.0 / 31.0));
+                }
+                assert_eq!(values[4], Some(3.0));
+                assert!(batch(&mut p, now, interval).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn delayed_batches_keep_peaks_at_event_time_without_replaying_old_events() {
         let mut p = Presents::new(1000);
         let interval = Duration::from_millis(100);
         present(&mut p, 1, 10, 100, 0);
         assert_eq!(
             batch(&mut p, 100, interval),
-            [(100, [None, None, Some(0.0)])]
+            [(100, [None, None, Some(0.0), None, None])]
         );
         for start in [
             180, 196, 212, 228, 244, 260, 276, 292, 308, 324, 340, 356, 372, 388, 404,
@@ -558,7 +841,14 @@ mod tests {
         let points = batch(&mut p, 505, interval);
         assert_eq!(
             points.iter().map(|(at, v)| (*at, v[1])).collect::<Vec<_>>(),
-            [(100, Some(80.0)), (213, Some(16.0)), (325, Some(16.0))]
+            // Windows start at 100, 200, 300 and 400. Plot the first real
+            // completion in each window, even when ETW delivers one batch.
+            [
+                (100, Some(80.0)),
+                (213, Some(16.0)),
+                (309, Some(16.0)),
+                (405, Some(16.0))
+            ]
         );
         assert!(p.measure(605, interval, |_, _| unreachable!()));
         assert!(!p.measure(2500, interval, |_, _| unreachable!()));
@@ -572,13 +862,16 @@ mod tests {
         }
         assert_eq!(
             batch(&mut p, 300, ONE_SECOND),
-            [(100, [Some(25.0), Some(80.0), Some(9.0)])]
+            [(100, [Some(25.0), Some(80.0), Some(9.0), None, None])]
         );
         present(&mut p, 1, 10, 1211, 1);
         let points = batch(&mut p, 1212, Duration::from_millis(100));
         assert_eq!(
             points,
-            [(1212, [Some(2000.0 / 1011.0), Some(991.0), Some(1.0)])]
+            [(
+                1212,
+                [Some(2000.0 / 1011.0), Some(991.0), Some(1.0), None, None]
+            )]
         );
     }
 
@@ -602,13 +895,13 @@ mod tests {
         present(&mut presents, 1, 10, 200, 2);
         assert_eq!(
             batch(&mut presents, 250, ONE_SECOND).last().map(|p| p.1),
-            Some([Some(10.0), Some(100.0), Some(3.0)])
+            Some([Some(10.0), Some(100.0), Some(3.0), None, None])
         );
         presents.clear();
         present(&mut presents, 1, 10, 300, 1);
         assert_eq!(
             batch(&mut presents, 350, ONE_SECOND).last().map(|p| p.1),
-            Some([None, None, Some(1.0)])
+            Some([None, None, Some(1.0), None, None])
         );
     }
 }

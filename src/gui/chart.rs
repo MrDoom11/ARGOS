@@ -15,57 +15,69 @@ use windows_sys::Win32::Graphics::Gdi::{
 use crate::watch::{MetricPoint, MetricSnapshot, Reading};
 
 use super::appearance::Palette;
+use super::board::Display;
 
 pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
 pub(super) struct PaintStyle<'a> {
+    pub(super) display: Display,
     pub(super) fonts: &'a ChartFonts,
     pub(super) palette: Palette,
     pub(super) axis_ceiling: Option<f64>,
     pub(super) notice: Option<&'static str>,
 }
 
+pub(super) type Series<'a> = (
+    &'a MetricSnapshot,
+    COLORREF,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 pub(super) fn paint(
     dc: HDC,
     rect: RECT,
     dpi: u32,
-    series: &[(&MetricSnapshot, COLORREF, Option<&str>)],
+    series: &[Series<'_>],
     at: Instant,
     window: Duration,
     PaintStyle {
+        display,
         fonts,
         palette,
         axis_ceiling,
         notice,
     }: PaintStyle<'_>,
 ) {
-    let Some(&(first, _, _)) = series.first() else {
+    let Some(&(first, _, _, _)) = series.first() else {
         return;
     };
     let unit = first.unit.trim();
-    if series
-        .iter()
-        .any(|(metric, _, _)| metric.unit.trim() != unit)
+    if display == Display::Graph
+        && series
+            .iter()
+            .any(|(metric, _, _, _)| metric.unit.trim() != unit)
     {
         return;
     }
     let px = |dips: i32| (dips * dpi as i32 + 48) / 96;
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
-    if width < px(62) || height < px(43) {
+    if width < px(25) || height < px(12) {
         return;
     }
 
     let views: Vec<_> = series
         .iter()
-        .map(|&(metric, color, gpu)| {
+        .map(|&(metric, color, gpu, alias)| {
             let points = visible_points(&metric.points, at, window);
             SeriesView {
                 metric,
                 color,
                 gpu,
+                alias,
                 timeline: Timeline {
                     points,
                     at,
@@ -78,7 +90,7 @@ pub(super) fn paint(
     let scale = if let Some(ceiling) = axis_ceiling {
         Scale::fixed([ceiling].into_iter())
     } else {
-        Scale::fixed(series.iter().map(|(metric, _, _)| metric.axis_max))
+        Scale::fixed(series.iter().map(|(metric, _, _, _)| metric.axis_max))
     };
     // Restaurar o contexto evita que uma fonte continue selecionada após o desenho.
     let Some(_state) = SavedDc::new(dc) else {
@@ -104,18 +116,94 @@ pub(super) fn paint(
         );
     }
 
+    // Tiny 10 × 10 cells still show a live reading rather than disappearing.
+    let flow = display == Display::Graph && views.len() >= 3;
+    if width < px(62) || height < px(if flow { 17 } else { 43 }) {
+        let view = &views[0];
+        let value = live(view);
+        fonts.detail[usize::from(palette.text_outline.is_some())].select(dc);
+        let mut top = rect.top;
+        if height >= px(26) {
+            top += px(12);
+            text(
+                dc,
+                (rect.left + 1, rect.top, rect.right - 1, top),
+                &view.label(true),
+                palette.text,
+                palette.text_outline,
+                DT_CENTER,
+            );
+        }
+        text(
+            dc,
+            (rect.left + 1, top, rect.right - 1, rect.bottom),
+            &readout(view.metric.unit, value),
+            ink(view, value, palette),
+            palette.text_outline,
+            DT_CENTER,
+        );
+        return;
+    }
+
+    if display != Display::Graph {
+        let style = PaintStyle {
+            display,
+            fonts,
+            palette,
+            axis_ceiling,
+            notice,
+        };
+        paint_display(dc, rect, dpi, &views, style);
+        return;
+    }
     let left = rect.left + px(3);
     let right = rect.right - px(3);
-    let columns = ((right - left) / px(135).max(1)).clamp(1, views.len() as i32);
     let legend_row = px(if height < px(100) { 12 } else { 15 });
-    let rows = if first.address_label.is_some() {
-        let available = ((height - px(35)) / legend_row.max(1)).max(1);
-        (views.len().div_ceil(columns as usize) as i32).min(available)
-    } else {
-        legend_rows(views.len(), columns, height >= px(68))
-    };
     let legend_top = rect.top + px(2);
-    let legend_bottom = legend_top + rows * legend_row;
+    let max_rows = if first.address_label.is_some() {
+        ((height - px(35)) / legend_row.max(1)).max(1)
+    } else if height >= px(68) {
+        2
+    } else {
+        1
+    };
+    let font_variant = usize::from(palette.text_outline.is_some());
+    fonts.legend[font_variant].select(dc);
+    let legend_bottom = if flow {
+        paint_flow_legend(
+            dc,
+            RECT {
+                left,
+                top: legend_top,
+                right,
+                bottom: legend_top + max_rows * legend_row,
+            },
+            &views,
+            legend_row,
+            px(5),
+            scale,
+            palette,
+        )
+    } else {
+        let columns = ((right - left) / px(135).max(1)).clamp(1, views.len() as i32);
+        let rows = (views.len().div_ceil(columns as usize) as i32).min(max_rows);
+        let bottom = legend_top + rows * legend_row;
+        paint_legend(
+            dc,
+            RECT {
+                left,
+                top: legend_top,
+                right,
+                bottom,
+            },
+            &views,
+            (columns, rows),
+            px(5),
+            scale,
+            palette,
+        );
+        bottom
+    };
     let stat_row = px(12);
     let stats_width = px(if views.len() == 1 { 185 } else { 240 });
     let show_stats = views.len() <= 4
@@ -127,7 +215,6 @@ pub(super) fn paint(
         0
     };
     let bottom = rect.bottom - px(2);
-    let font_variant = usize::from(palette.text_outline.is_some());
     fonts.detail[font_variant].select(dc);
     let gutter = (text_width(dc, &axis_text(scale.high)) + px(5)).min(width / 2);
     let plot = RECT {
@@ -137,21 +224,6 @@ pub(super) fn paint(
         bottom: bottom - stats_height,
     };
 
-    fonts.legend[font_variant].select(dc);
-    paint_legend(
-        dc,
-        RECT {
-            left,
-            top: legend_top,
-            right,
-            bottom: legend_bottom,
-        },
-        &views,
-        (columns, rows),
-        px(5),
-        scale,
-        palette,
-    );
     if plot.right <= plot.left || plot.bottom - plot.top < px(5) {
         return;
     }
@@ -181,6 +253,269 @@ pub(super) fn paint(
             palette,
         );
     }
+}
+
+fn live(view: &SeriesView<'_>) -> Option<f64> {
+    let t = view.timeline;
+    current_reading(t.points, t.at, t.interval, view.metric.confirmed_at)
+        .and_then(measured)
+        .filter(|n| n.is_finite())
+}
+
+fn readout(unit: &str, value: Option<f64>) -> String {
+    let Some(v) = value.filter(|v| v.is_finite()) else {
+        return "N/D".into();
+    };
+    match unit {
+        "" if v == 0.0 => "Inativo".into(),
+        "" if v == 1.0 => "Ativo".into(),
+        "" => "N/D".into(),
+        " eventos" if v == 1.0 => "1 evento".into(),
+        " eventos" => format!("{v:.0} eventos"),
+        " FPS" | " MHz" => format!("{v:.0}{unit}"),
+        " MiB" if v >= 1024.0 => format!("{} GiB", value_text(v / 1024.0)),
+        _ if v.fract() == 0.0 => format!("{v:.0}{unit}"),
+        _ => format!("{}{unit}", value_text(v)),
+    }
+}
+
+fn ink(view: &SeriesView<'_>, value: Option<f64>, palette: Palette) -> COLORREF {
+    let light = palette.text == rgb(18, 23, 29);
+    match (view.metric.unit, value) {
+        (_, None) => palette.muted,
+        ("", Some(1.0)) | (" eventos", Some(1.0..)) => {
+            if light {
+                rgb(165, 58, 10)
+            } else {
+                rgb(255, 155, 110)
+            }
+        }
+        ("" | " eventos", _) => {
+            if light {
+                rgb(0, 110, 84)
+            } else {
+                rgb(72, 215, 185)
+            }
+        }
+        _ if light && palette.text_outline.is_none() => {
+            let c = view.color;
+            rgb(
+                ((c & 255) * 3 / 5) as u8,
+                (((c >> 8) & 255) * 3 / 5) as u8,
+                (((c >> 16) & 255) * 3 / 5) as u8,
+            )
+        }
+        _ => view.color,
+    }
+}
+
+fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style: PaintStyle<'_>) {
+    let PaintStyle {
+        fonts,
+        palette,
+        notice,
+        display,
+        ..
+    } = style;
+    let px = |dips: i32| (dips * dpi as i32 + 48) / 96;
+    let outline = palette.text_outline;
+    let variant = usize::from(outline.is_some());
+    let left = rect.left + px(7);
+    let right = rect.right - px(7);
+    let top = rect.top + px(3);
+    let bottom = rect.bottom - px(3);
+    let width = right - left;
+    let height = bottom - top;
+    let view = &views[0];
+    let compact = width < px(175);
+    let line = px(16);
+    let list = display == Display::List || views.len() > 1;
+    let show_header = !list || height >= line * (views.len() as i32 + 1);
+    let body = if show_header { top + line } else { top };
+    let name = |v: &SeriesView<'_>| {
+        if let Some(alias) = v.alias {
+            return alias.to_owned();
+        }
+        let name = if compact || list {
+            compact_name(v.metric.name)
+        } else {
+            v.metric.name
+        };
+        match v.gpu {
+            Some(device) if device.len() <= 4 => format!("{device} · {name}"),
+            Some(device) if list => format!("{name} · {device}"),
+            _ => name.to_owned(),
+        }
+    };
+    if show_header {
+        fonts.legend[variant].select(dc);
+        let title = if list && view.metric.address_label.is_none() {
+            format!("{} sensores", views.len())
+        } else {
+            name(view)
+        };
+        text(
+            dc,
+            (left, top, right, body),
+            &title,
+            palette.text,
+            outline,
+            DT_LEFT,
+        );
+    }
+    if let Some(message) = notice
+        && views.iter().all(|v| live(v).is_none())
+    {
+        paint_notice(
+            dc,
+            RECT {
+                left,
+                top: body,
+                right,
+                bottom,
+            },
+            message,
+            fonts,
+            palette,
+            px(2),
+            variant,
+        );
+        return;
+    }
+    if list {
+        let n = views.len() as i32;
+        let row = ((bottom - body) / n).min(px(38));
+        let origin = body + (bottom - body - row * n) / 2;
+        for (i, v) in views.iter().enumerate() {
+            let y = origin + row * i as i32;
+            let value = live(v);
+            let content = readout(v.metric.unit, value);
+            let color = ink(v, value, palette);
+            if row >= px(19) && width >= px(170) {
+                fonts.numbers[0][variant].select(dc);
+            } else {
+                fonts.legend[variant].select(dc);
+            }
+            let boundary = (right - text_width(dc, &content) - px(4)).max(left + width / 4);
+            text(
+                dc,
+                (boundary, y, right, y + row),
+                &content,
+                color,
+                outline,
+                DT_RIGHT,
+            );
+            fonts.legend[variant].select(dc);
+            let title = v
+                .metric
+                .address_label
+                .as_deref()
+                .map_or_else(|| name(v), str::to_owned);
+            text(
+                dc,
+                (left, y, boundary - px(2), y + row),
+                &title,
+                palette.text,
+                outline,
+                DT_LEFT,
+            );
+        }
+        return;
+    }
+    let value = live(view);
+    let content = readout(view.metric.unit, value);
+    let color = ink(view, value, palette);
+    let bar = display == Display::Bar;
+    let note = if display == Display::Counter {
+        Some("Desde a ativação".to_owned())
+    } else if let Some(address) = &view.metric.address_label {
+        Some(address.to_string())
+    } else if let Some(device) = view.gpu.filter(|d| d.len() > 4) {
+        Some(device.to_owned())
+    } else if let Some(ip) = view.metric.remote_ip {
+        Some(ip.to_string())
+    } else if bar && view.metric.unit != "%" {
+        Some(format!(
+            "Escala até {}",
+            readout(view.metric.unit, Some(view.metric.axis_max))
+        ))
+    } else {
+        None
+    };
+    let mut end = bottom;
+    if let Some(note) = note
+        && height >= px(74)
+    {
+        fonts.detail[variant].select(dc);
+        text(
+            dc,
+            (left, end - line, right, end),
+            &note,
+            palette.muted,
+            outline,
+            DT_CENTER,
+        );
+        end -= line;
+    }
+    if bar && end - body >= px(21) {
+        let track = RECT {
+            left,
+            top: end - px(7),
+            right,
+            bottom: end - px(2),
+        };
+        fill(dc, track, palette.grid);
+        if let Some(v) = value
+            && view.metric.axis_max > 0.0
+        {
+            let portion = (v / view.metric.axis_max).clamp(0.0, 1.0);
+            let filled = (f64::from(width) * portion).round() as i32;
+            if filled > 0 {
+                fill(
+                    dc,
+                    RECT {
+                        right: left + filled,
+                        ..track
+                    },
+                    color,
+                );
+            }
+        }
+        end -= px(9);
+    }
+    fonts.legend[variant].select(dc);
+    for (i, size) in [14, 20, 28, 38].into_iter().enumerate() {
+        if end - body < px(size) {
+            break;
+        }
+        fonts.numbers[i][variant].select(dc);
+        if text_width(dc, &content) > width {
+            if i == 0 {
+                fonts.legend[variant].select(dc);
+            } else {
+                fonts.numbers[i - 1][variant].select(dc);
+            }
+            break;
+        }
+    }
+    text(
+        dc,
+        (left, body, right, end),
+        &content,
+        color,
+        outline,
+        DT_CENTER,
+    );
+}
+
+#[test]
+fn live_displays_distinguish_inactive_zero_and_missing() {
+    assert_eq!(readout("", Some(0.0)), "Inativo");
+    assert_eq!(readout("", Some(1.0)), "Ativo");
+    assert_eq!(readout("", None), "N/D");
+    assert_eq!(readout(" eventos", Some(0.0)), "0 eventos");
+    assert_eq!(readout(" ms", Some(0.0)), "0 ms");
+    assert_eq!(readout(" ms", Some(f64::NAN)), "N/D");
 }
 
 fn paint_notice(
@@ -252,12 +587,32 @@ struct SeriesView<'a> {
     metric: &'a MetricSnapshot,
     color: COLORREF,
     gpu: Option<&'a str>,
+    alias: Option<&'a str>,
     timeline: Timeline<'a>,
 }
 
 impl SeriesView<'_> {
     fn label(&self, compact: bool) -> Cow<'_, str> {
+        if let Some(alias) = self.alias {
+            return self
+                .metric
+                .address_label
+                .as_ref()
+                .map_or(Cow::Borrowed(alias), |address| {
+                    Cow::Owned(format!("{alias} · {address}"))
+                });
+        }
         if let Some(address) = &self.metric.address_label {
+            if matches!(self.metric.name, "Jitter ICMP" | "Perda ICMP") {
+                return Cow::Owned(format!(
+                    "{} · {address}",
+                    if self.metric.unit == "%" {
+                        "Perda"
+                    } else {
+                        "Jitter"
+                    }
+                ));
+            }
             return Cow::Borrowed(address);
         }
         let metric = if compact {
@@ -274,9 +629,154 @@ impl SeriesView<'_> {
     }
 }
 
-fn legend_rows(series: usize, columns: i32, room_for_second_row: bool) -> i32 {
-    let row_limit = if room_for_second_row { 2 } else { 1 };
-    series.div_ceil(columns as usize).min(row_limit) as i32
+struct LegendItem<'a> {
+    name: Cow<'a, str>,
+    current: String,
+    value_width: i32,
+    color: COLORREF,
+}
+
+impl<'a> LegendItem<'a> {
+    fn new(dc: HDC, view: &'a SeriesView<'_>, compact: bool, scale: Scale) -> Self {
+        let current = current_label(view, compact, scale);
+        Self {
+            value_width: text_width(dc, &current) + 1,
+            name: view.label(compact),
+            current,
+            color: view.color,
+        }
+    }
+
+    fn paint(
+        &self,
+        dc: HDC,
+        (left, top, right, bottom): (i32, i32, i32, i32),
+        marker: i32,
+        palette: Palette,
+    ) {
+        let row_height = bottom - top;
+        let mark_top = top + (row_height - marker) / 2;
+        fill(
+            dc,
+            RECT {
+                left,
+                top: mark_top,
+                right: left + marker,
+                bottom: mark_top + marker,
+            },
+            self.color,
+        );
+
+        let label_left = left + marker + marker / 2;
+        let value_width = self.value_width.min((right - label_left).max(0));
+        let label_right = right - value_width - marker / 2;
+        text(
+            dc,
+            (label_left, top, label_right, bottom),
+            &self.name,
+            palette.text,
+            palette.text_outline,
+            DT_LEFT,
+        );
+        text(
+            dc,
+            (right - value_width, top, right, bottom),
+            &self.current,
+            palette.text,
+            palette.text_outline,
+            DT_RIGHT,
+        );
+    }
+}
+
+// Measure the visible entries only, using the font and DPI selected for this cell.
+fn paint_flow_legend(
+    dc: HDC,
+    bounds: RECT,
+    views: &[SeriesView<'_>],
+    row_height: i32,
+    marker: i32,
+    scale: Scale,
+    palette: Palette,
+) -> i32 {
+    let width = bounds.right - bounds.left;
+    let compact = width < marker * 25 * views.len() as i32;
+    let mut items = views
+        .iter()
+        .map(|view| {
+            let item = LegendItem::new(dc, view, compact, scale);
+            let fixed = marker + 2 * (marker / 2) + item.value_width;
+            let name = text_width(dc, &item.name);
+            // Keep short aliases intact. On the last line long names may use an
+            // ellipsis, but their values and the following sensors stay readable.
+            (item, fixed + name, fixed + name.min(marker * 7))
+        })
+        .peekable();
+    let mut row = Vec::with_capacity(views.len().min(6));
+    let mut remaining = views.len();
+    let mut top = bounds.top;
+    loop {
+        let last_line = top + 2 * row_height > bounds.bottom;
+        let mut natural = 0;
+        let mut minimum = 0;
+        while let Some(&(_, full, short)) = items.peek() {
+            let gap = if row.is_empty() { 0 } else { marker };
+            let needed = if last_line {
+                minimum + short
+            } else {
+                natural + full
+            };
+            if !row.is_empty() && needed + gap > width {
+                break;
+            }
+            natural += full + gap;
+            minimum += short + gap;
+            row.push(items.next().unwrap());
+            remaining -= 1;
+        }
+        let mut available = width;
+        let suffix = if last_line && remaining > 0 {
+            loop {
+                let label = format!("+{remaining}");
+                available = width - marker - text_width(dc, &label) - 1;
+                if minimum <= available || row.len() <= 1 {
+                    break Some(label);
+                }
+                let (_, full, short) = row.pop().unwrap();
+                natural -= full + marker;
+                minimum -= short + marker;
+                remaining += 1;
+            }
+        } else {
+            None
+        };
+        // Use comfortable spacing when possible and tighten gaps before names.
+        let gaps = (row.len() as i32 - 1).max(0);
+        let extra_gap = ((available - natural) / gaps.max(1)).clamp(0, marker);
+        let mut spare = (available - minimum - extra_gap * gaps).max(0);
+        let mut left = bounds.left;
+        for (item, full, short) in row.drain(..) {
+            let extra = spare.min(full - short);
+            spare -= extra;
+            let right = (left + short + extra).min(bounds.left + available);
+            item.paint(dc, (left, top, right, top + row_height), marker, palette);
+            left = right + marker + extra_gap;
+        }
+        if let Some(label) = suffix {
+            text(
+                dc,
+                (left - extra_gap, top, bounds.right, top + row_height),
+                &label,
+                palette.muted,
+                palette.text_outline,
+                DT_LEFT,
+            );
+        }
+        top += row_height;
+        if remaining == 0 || last_line {
+            return top;
+        }
+    }
 }
 
 fn paint_legend(
@@ -303,44 +803,16 @@ fn paint_legend(
         (left, top, left + column_width - marker, top + row_height)
     };
     for (index, view) in views.iter().take(visible).enumerate() {
-        let (left, top, right, bottom) = cell(index);
-        let mark_top = top + (row_height - marker) / 2;
-        fill(
-            dc,
-            RECT {
-                left,
-                top: mark_top,
-                right: left + marker,
-                bottom: mark_top + marker,
-            },
-            view.color,
-        );
-
-        let label_left = left + marker + marker / 2;
         let compact = column_width < marker * 25;
-        let current = current_label(view, compact, scale);
-        let value_width = (text_width(dc, &current) + 1).min((right - label_left).max(0));
-        let label_right = right - value_width - marker / 2;
-        let mut name = view.label(compact);
-        if !compact && text_width(dc, &name) > label_right - label_left {
-            name = view.label(true);
+        let mut item = LegendItem::new(dc, view, compact, scale);
+        let (left, _, right, _) = cell(index);
+        if !compact
+            && text_width(dc, &item.name) + marker + 2 * (marker / 2) + item.value_width
+                > right - left
+        {
+            item.name = view.label(true);
         }
-        text(
-            dc,
-            (label_left, top, label_right, bottom),
-            &name,
-            palette.text,
-            palette.text_outline,
-            DT_LEFT,
-        );
-        text(
-            dc,
-            (right - value_width, top, right, bottom),
-            &current,
-            palette.text,
-            palette.text_outline,
-            DT_RIGHT,
-        );
+        item.paint(dc, cell(index), marker, palette);
     }
     if visible < views.len() {
         let hidden = views.len() - visible;
@@ -388,6 +860,13 @@ fn current_label(view: &SeriesView<'_>, compact: bool, scale: Scale) -> String {
 
 fn compact_name(name: &str) -> &str {
     match name {
+        "Limite de potência da GPU" => "Lim. potência GPU",
+        "Limite térmico da GPU" => "Lim. térmico GPU",
+        "Limite térmico da CPU (Windows)" => "Lim. térmico CPU",
+        "Núcleo lógico mais ocupado" => "Núcleo mais ocupado",
+        "Latência de leitura" => "Lat. leitura",
+        "Latência de escrita" => "Lat. escrita",
+        "GPU Busy (por quadro)" => "GPU Busy",
         "Temperatura da GPU" => "Temp. GPU",
         "Temperatura da CPU" => "Temp. CPU",
         "Potência da GPU" => "Pot. GPU",
@@ -812,6 +1291,7 @@ struct Object(HGDIOBJ);
 pub(super) struct ChartFonts {
     legend: [Object; 2],
     detail: [Object; 2],
+    numbers: [[Object; 2]; 4],
 }
 
 impl ChartFonts {
@@ -820,6 +1300,9 @@ impl ChartFonts {
         let qualities = [ANTIALIASED_QUALITY, NONANTIALIASED_QUALITY];
         Self {
             legend: qualities.map(|quality| Object::font(px(11), FW_SEMIBOLD, quality)),
+            numbers: [14, 20, 28, 38].map(|height| {
+                qualities.map(|quality| Object::font(px(height), FW_SEMIBOLD, quality))
+            }),
             detail: qualities.map(|quality| Object::font(px(10), FW_NORMAL, quality)),
         }
     }
@@ -875,6 +1358,194 @@ impl Drop for Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_legends_pack_by_text_width_and_wrap_in_board_order() {
+        use super::super::{
+            appearance::{Appearance, Theme},
+            surface::Surface,
+        };
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let at = Instant::now();
+        let metric = MetricSnapshot {
+            name: "Uso da CPU",
+            unit: "%",
+            source: "Teste",
+            axis_max: 100.0,
+            points: vec![point(at, Reading::Value(42.0))],
+            requires_admin: false,
+            interval: Duration::from_secs(1),
+            address_label: None,
+            remote_ip: None,
+            confirmed_at: None,
+        };
+        let mut series = vec![
+            (&metric, rgb(0, 255, 255), None, None),
+            (&metric, rgb(255, 171, 63), None, Some("TOP1")),
+            (&metric, rgb(143, 230, 91), None, Some("GPU")),
+            (&metric, rgb(230, 90, 179), None, Some("D:")),
+        ];
+        series.resize(
+            10,
+            (
+                &metric,
+                rgb(243, 187, 54),
+                None,
+                Some("Sensor com um nome longo"),
+            ),
+        );
+        for dpi in [96, 144, 192] {
+            let px = |dips: i32| (dips * dpi as i32 + 48) / 96;
+            let mut surface = Surface::default();
+            let dc = surface
+                .target(std::ptr::null_mut(), px(320), px(90))
+                .unwrap();
+            let fonts = ChartFonts::new(dpi);
+            for palette in [
+                Theme::Dark.palette(),
+                Appearance {
+                    theme: Theme::Light,
+                    opacity: 0,
+                }
+                .layered_palette(),
+            ] {
+                let render = |width, height, count| {
+                    paint(
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: px(width),
+                            bottom: px(height),
+                        },
+                        dpi,
+                        &series[..count],
+                        at,
+                        Duration::from_secs(60),
+                        PaintStyle {
+                            display: Display::Graph,
+                            fonts: &fonts,
+                            palette,
+                            axis_ceiling: None,
+                            notice: None,
+                        },
+                    );
+                };
+                let marker = |index: usize, y| {
+                    (0..px(320)).find(|&x| unsafe { GetPixel(dc, x, px(y)) } == series[index].1)
+                };
+                render(320, 66, 3);
+                let [first, second, third] = [0, 1, 2].map(|i| marker(i, 8).unwrap());
+                assert!(first < second && second < third);
+                assert!(second - first > third - second);
+                render(206, 84, 3);
+                assert!(marker(1, 8).is_some());
+                assert_eq!(marker(2, 20), Some(px(3)));
+                render(320, 66, 4);
+                assert!(marker(3, 8).is_some());
+                // A large group still shows the first three on one line. Further
+                // curves cannot push the plot down when the cell is short.
+                render(320, 66, 10);
+                assert!(marker(2, 8).is_some());
+                assert!(marker(4, 20).is_none());
+                render(320, 84, 10);
+                assert!(marker(4, 20).is_some());
+                render(320, 32, 3);
+                assert_eq!(marker(2, 8), Some(third));
+                render(320, 66, 2);
+                assert_eq!(marker(1, 8), Some(px(160)));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_grid_draws_live_states_and_keeps_values_inside_cells() {
+        use super::super::{appearance::Theme, surface::Surface};
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let mut surface = Surface::default();
+        let at = Instant::now();
+        let metric = |name, unit, reading| MetricSnapshot {
+            name,
+            unit,
+            source: "Teste",
+            axis_max: 100.0,
+            points: vec![point(at, reading)],
+            requires_admin: false,
+            interval: Duration::from_secs(1),
+            address_label: None,
+            remote_ip: None,
+            confirmed_at: None,
+        };
+        let active = metric("Limite térmico da GPU", "", Reading::Value(1.0));
+        let missing = metric("Limite de potência da GPU", "", Reading::Unavailable);
+        let peak = metric("Núcleo lógico mais ocupado", "%", Reading::Value(76.9));
+        let fps = metric("FPS 1% Low (10 s)", " FPS", Reading::Value(92.0));
+        let events = metric("Erros WHEA", " eventos", Reading::Value(0.0));
+        let disk = metric("Latência de leitura", " ms", Reading::Value(0.15));
+        let green = rgb(72, 215, 185);
+        let orange = rgb(255, 182, 103);
+        let blue = rgb(108, 181, 254);
+        let graphics = [
+            (Display::Value, vec![(&fps, green, None, None)]),
+            (
+                Display::State,
+                vec![(&active, blue, Some("RTX 5060 Ti"), None)],
+            ),
+            (
+                Display::List,
+                vec![
+                    (&disk, blue, Some("C:"), None),
+                    (&peak, green, None, None),
+                    (&fps, orange, None, None),
+                ],
+            ),
+            (Display::Bar, vec![(&peak, blue, None, None)]),
+            (
+                Display::State,
+                vec![(&missing, green, Some("RTX 5060 Ti"), None)],
+            ),
+            (Display::Counter, vec![(&events, blue, None, None)]),
+        ];
+        let fonts = ChartFonts::new(96);
+        for (row, theme) in [Theme::Dark, Theme::Light].into_iter().enumerate() {
+            let palette = theme.palette();
+            let dc = surface.target(std::ptr::null_mut(), 600, 400).unwrap();
+            for (idx, (display, series)) in graphics.iter().enumerate() {
+                let left = (idx % 3) as i32 * 200;
+                let top = (idx / 3) as i32 * 100 + row as i32 * 200;
+                let rect = RECT {
+                    left,
+                    top,
+                    right: left + 200,
+                    bottom: top + 100,
+                };
+                paint(
+                    dc,
+                    rect,
+                    96,
+                    series,
+                    at,
+                    Duration::from_secs(60),
+                    PaintStyle {
+                        display: *display,
+                        fonts: &fonts,
+                        palette,
+                        axis_ceiling: None,
+                        notice: None,
+                    },
+                );
+                let mut painted = 0;
+                for y in (top + 20..top + 96).step_by(2) {
+                    for x in (left + 5..left + 195).step_by(2) {
+                        if unsafe { GetPixel(dc, x, y) } != palette.background {
+                            painted += 1;
+                        }
+                    }
+                }
+                assert!(painted > 6, "{display:?}");
+            }
+        }
+    }
 
     #[test]
     fn permission_notice_wraps_and_stays_centered_in_a_compact_plot() {
@@ -952,6 +1623,7 @@ mod tests {
             metric: &metric,
             color: 0,
             gpu: None,
+            alias: None,
             timeline: Timeline {
                 points: &[],
                 at,
@@ -1083,13 +1755,5 @@ mod tests {
     fn grid_has_small_square_cells_with_the_plot_boundaries() {
         assert!(grid_offsets(35, 12).eq([0, 12, 24, 35]));
         assert!(grid_offsets(24, 12).eq([0, 12, 24]));
-    }
-
-    #[test]
-    fn a_large_merge_keeps_its_legend_within_the_panel_budget() {
-        assert_eq!(legend_rows(10, 1, true), 2);
-        assert_eq!(legend_rows(10, 1, false), 1);
-        assert_eq!(legend_rows(3, 2, true), 2);
-        assert_eq!(legend_rows(1, 2, true), 1);
     }
 }

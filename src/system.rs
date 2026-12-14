@@ -109,6 +109,8 @@ impl CpuTimes {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, data: *mut c_void, size: u32, written: *mut u32)
+    -> i32;
     fn RtlGetVersion(version: *mut OsVersionInfo) -> i32;
 }
 
@@ -133,12 +135,142 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+fn thermal_state(values: impl Iterator<Item = (u32, u32)>) -> Option<bool> {
+    let mut complete = true;
+    let mut seen = false;
+    for (max, limit) in values {
+        seen = true;
+        if max == 0 || limit == 0 || limit > max {
+            complete = false;
+        } else if limit < max {
+            return Some(true);
+        }
+    }
+    (seen && complete).then_some(false)
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn reports_peak_logical_processor_not_the_mean() {
+        let core = |idle| ProcessorTimes {
+            idle,
+            kernel: 100,
+            ..Default::default()
+        };
+        let samples = [core(80), core(15)];
+        assert_eq!(busiest(&samples, &[]), None);
+        assert_eq!(
+            busiest(&samples, &[ProcessorTimes::default(); 2]),
+            Some(85.0)
+        );
+        assert_eq!(busiest(&samples, &samples), None);
+    }
+
+    #[test]
+    fn thermal_cap_needs_valid_windows_limits() {
+        assert_eq!(thermal_state([(4200, 4200)].into_iter()), Some(false));
+        assert_eq!(
+            thermal_state([(4200, 4200), (4200, 3200)].into_iter()),
+            Some(true)
+        );
+        assert_eq!(thermal_state([(4200, 0)].into_iter()), None);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SystemSampler {
     previous: Option<CpuTimes>,
+    cores: Vec<ProcessorTimes>,
+    baseline: Vec<ProcessorTimes>,
+    power: Vec<windows_sys::Win32::System::Power::PROCESSOR_POWER_INFORMATION>,
+}
+
+// SystemProcessorPerformanceInformation. KernelTime includes IdleTime.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorTimes {
+    idle: u64,
+    kernel: u64,
+    user: u64,
+    dpc: u64,
+    interrupt: u64,
+    count: u32,
+}
+
+impl ProcessorTimes {
+    fn times(self) -> CpuTimes {
+        CpuTimes {
+            idle: self.idle,
+            kernel: self.kernel,
+            user: self.user,
+        }
+    }
+}
+
+fn busiest(current: &[ProcessorTimes], previous: &[ProcessorTimes]) -> Option<f64> {
+    if current.len() != previous.len() {
+        return None;
+    }
+    current
+        .iter()
+        .zip(previous)
+        .filter_map(|(now, prior)| now.times().usage_since(prior.times()).ok().flatten())
+        .reduce(f64::max)
 }
 
 impl SystemSampler {
+    pub(crate) fn busiest_core(&mut self, enabled: bool) -> Option<f64> {
+        if !enabled || unsafe { GetActiveProcessorGroupCount() } != 1 {
+            self.baseline.clear();
+            return None;
+        }
+        let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        self.cores.resize(count, ProcessorTimes::default());
+        let size = size_of_val(self.cores.as_slice()) as u32;
+        let mut written = 0;
+        // Class 8 writes one fixed-size record per logical processor.
+        if count == 0
+            || unsafe {
+                NtQuerySystemInformation(8, self.cores.as_mut_ptr().cast(), size, &mut written)
+            } < 0
+            || written != size
+        {
+            self.baseline.clear();
+            return None;
+        }
+        let value = busiest(&self.cores, &self.baseline);
+        std::mem::swap(&mut self.cores, &mut self.baseline);
+        value
+    }
+
+    pub(crate) fn thermal_limit(&mut self) -> Option<bool> {
+        use windows_sys::Win32::System::Power::CallNtPowerInformation;
+        if unsafe { GetActiveProcessorGroupCount() } != 1 {
+            return None;
+        }
+        let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        self.power.resize(count, Default::default());
+        // ProcessorInformation (11). MhzLimit is the OS-reported thermal cap.
+        // CurrentMhz varies with load and must not be used to infer throttling.
+        if count == 0
+            || unsafe {
+                CallNtPowerInformation(
+                    11,
+                    std::ptr::null(),
+                    0,
+                    self.power.as_mut_ptr().cast(),
+                    size_of_val(self.power.as_slice()) as u32,
+                )
+            } < 0
+        {
+            return None;
+        }
+        thermal_state(self.power.iter().map(|p| (p.MaxMhz, p.MhzLimit)))
+    }
+
     pub(crate) fn cpu_usage(&mut self) -> io::Result<Option<f64>> {
         // Uma falha de leitura descarta a base para que a próxima amostra recomece a janela.
         let previous = self.previous.take();

@@ -120,7 +120,7 @@ impl IcmpRtt {
                     }
                 };
                 if count == 0 {
-                    return Err(no_reply());
+                    return no_reply();
                 }
                 let header = unsafe { reply.assume_init() }.header;
                 (header.Status, header.RoundTripTime)
@@ -148,7 +148,7 @@ impl IcmpRtt {
                     )
                 };
                 if count == 0 {
-                    return Err(no_reply());
+                    return no_reply();
                 }
                 let header = unsafe { reply.assume_init() }.header;
                 (header.Status, header.RoundTripTime)
@@ -156,7 +156,7 @@ impl IcmpRtt {
         };
         match status {
             IP_SUCCESS => Ok(Some(f64::from(rtt))),
-            IP_REQ_TIMED_OUT => Err("sem resposta".to_owned()),
+            IP_REQ_TIMED_OUT => Ok(None),
             _ => Err(format!("sem resposta válida (código {status})")),
         }
     }
@@ -177,11 +177,12 @@ fn socket_address(address: Ipv6Addr, scope: u32) -> SOCKADDR_IN6 {
     }
 }
 
-fn no_reply() -> String {
+// Ok(None) is exclusively a timed-out ICMP attempt, never a local error.
+fn no_reply() -> Result<Option<f64>, String> {
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(IP_REQ_TIMED_OUT as i32) {
-        "sem resposta".to_owned()
+        Ok(None)
     } else {
-        format!("sonda indisponível ({error})")
+        Err(format!("sonda indisponível ({error})"))
     }
 }

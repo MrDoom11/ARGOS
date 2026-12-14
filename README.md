@@ -27,13 +27,14 @@ O ARGOS é um aplicativo nativo escrito em Rust. Ele obtém as leituras diretame
 
 | Grupo | Leituras disponíveis |
 | --- | --- |
-| **Processador** | Uso total, temperatura e potência média do pacote em CPUs compatíveis. |
+| **Processador** | Uso total, processador lógico mais ocupado, temperatura, potência média do pacote e limitação térmica informada pelo Windows. |
 | **Memória** | RAM usada e disponível. |
-| **Placa de vídeo** | Uso, temperatura, potência da placa, clocks, VRAM e atividade dos motores de vídeo conforme o modelo e o driver. É possível acompanhar placas NVIDIA e Radeon ao mesmo tempo, com histórico por GPU. |
+| **Sistema** | Eventos de hardware do WHEA-Logger registrados desde a ativação do contador. |
+| **Placa de vídeo** | Uso, temperatura, potência da placa, clocks, VRAM e atividade dos motores de vídeo conforme o modelo e o driver. Nas NVIDIA compatíveis, também há limites de potência e temperatura e tráfego PCIe RX e TX. É possível acompanhar NVIDIA e Radeon ao mesmo tempo. |
 | **Contadores NVIDIA GPM** | Atividade dos SMs, ocupação de warps, atividade Tensor e FP32 e uso da largura de banda da VRAM nas GPUs que expõem esses contadores. |
-| **Quadros** | FPS do aplicativo, pico do intervalo entre quadros e pico do tempo dentro de `Present()`. |
-| **Rede** | Download e upload do adaptador físico escolhido, latência do aplicativo monitorado e ping personalizado para até quatro destinos. |
-| **Armazenamento** | Taxas de leitura e escrita, atividade de E/S e espaço ocupado por volume local. |
+| **Quadros** | FPS do aplicativo, 1% Low, GPU Busy, pico do intervalo entre quadros e pico do tempo dentro de `Present()`. |
+| **Rede** | Download e upload do adaptador físico escolhido, latência do aplicativo, ping personalizado para até quatro destinos, jitter e perda de respostas ICMP. |
+| **Armazenamento** | Taxas e latências médias de leitura e escrita, atividade de E/S e espaço ocupado por volume local. |
 
 ## Instalação
 
@@ -58,11 +59,11 @@ Baixe e abra `ARGOS-Setup.exe`. A tela inicial oferece duas opções. [Última v
 
 </details>
 
-Para abrir o painel ao entrar na conta do Windows, use **Painel → Iniciar com o Windows** na versão instalada. Para desinstalar o ARGOS, procure por ele na lista de aplicativos instalados do Windows.
+Para abrir o painel ao entrar na conta do Windows, use **Preferências → Iniciar com o Windows** na versão instalada. Para desinstalar o ARGOS, procure por ele na lista de aplicativos instalados do Windows.
 
 ### Atualizações
 
-O ARGOS consulta novas versões estáveis ao abrir. Para consultar manualmente, clique com o botão direito no painel e selecione **Buscar por atualizações**. Assim que o download estiver verificado, abra **Atualizações** e escolha **Atualizar e reiniciar** ou **Atualizar ao fechar**. O agendamento vale para a sessão atual. As novidades aparecem na primeira abertura após a atualização.
+O ARGOS consulta novas versões estáveis ao abrir. Para consultar manualmente, clique com o botão direito no painel e abra **Preferências → Atualizações → Buscar por atualizações**. Após a verificação do download, volte a **Atualizações** e escolha **Atualizar e reiniciar** ou **Atualizar ao fechar**. O agendamento vale para a sessão atual. As novidades aparecem na primeira abertura após a atualização.
 
 <details>
 <summary>Verificação de atualizações e escolha da versão</summary>
@@ -81,19 +82,22 @@ Na primeira abertura, o guia rápido apresenta os controles. Se houver um segund
 
 | Para fazer isto | Use |
 | --- | --- |
-| Escolher o que acompanhar | **Sensores** (`F2`). Para selecionar mais de uma placa, abra **GPU → GPUs monitoradas**. O modo automático usa uma GPU e dá preferência à NVIDIA. |
-| Mudar o período visível | **Painel → Histórico** (`F3`). Escolha 30 s, 1 min, 2 min ou 5 min. |
-| Redimensionar a grade | **Painel → Grade** (`F4`). A grade tem de 1 a 6 colunas e de 1 a 4 linhas visíveis. Use a rolagem para ver os gráficos abaixo. |
-| Mover ou redimensionar a janela | Selecione **Mover janela** e arraste o painel. Arraste as bordas para redimensionar. No modo normal, é possível encaixar a janela usando o gesto configurado no **FancyZones** do PowerToys. |
-| Reorganizar ou mesclar gráficos | Arraste para reorganizar. Com opacidade em 100%, clique com o botão direito sobre um gráfico para abrir **Gráfico** e mover, mesclar curvas da mesma unidade ou separá-las. |
-| Ajustar tema, opacidade e cores | **Painel → Aparência** reúne os temas claro e escuro, a opacidade de 0% a 100% e **Cor dos gráficos**. Com opacidade abaixo de 100%, use a faixa superior de 10 pixels para abrir o menu. A barra de rolagem continua interativa e os demais cliques passam para o aplicativo de baixo. |
-| Alterar a cadência de leitura | **Painel → Intervalo de amostragem**. As opções são 100, 200, 500 e 1.000 ms. A alteração vale para os sensores ativos e preserva até cinco minutos de histórico. O GPM da NVIDIA exige no mínimo 101 ms. |
+| Localizar um sensor ou ajuste | Use **Ctrl+K** no menu rápido. A busca reconhece o nome original e o nome personalizado. Arraste o menu pelo cabeçalho para ver a grade enquanto edita. |
+| Escolher sensores e renomeá-los | Abra **Sensores** (`F2`) e selecione uma categoria. Em **Ativos**, as leituras aparecem agrupadas por célula. Clique no lápis para editar o nome. |
+| Ajustar a grade | Use **Grade** (`F4`) e clique no canto inferior direito da área desejada. O limite é de 10 × 10, até 100 posições. |
+| Escolher um mostrador | Clique em uma célula para mudar o formato. Use gráfico, valor, barra ou lista, conforme a leitura. Mescle curvas da mesma unidade ou agrupe até três leituras em uma lista. |
+| Reorganizar o painel | Ative **Editar grade** para arrastar as células mesmo com opacidade de 0%. Clique em **Concluir** para voltar ao comportamento anterior. Escolher um sensor ativo em uma célula vazia move o mostrador inteiro. |
+| Desfazer ou refazer | Com o painel em foco, use **Ctrl+Z** ou **Ctrl+Y**. O histórico guarda até 32 alterações na sessão. O ARGOS salva a configuração ao fechar e descarta o histórico de edição. |
+| Mover ou redimensionar a janela | Abra **Janela → Mover janela** e arraste o painel. Arraste as bordas para redimensionar. No modo normal, é possível encaixar a janela com o FancyZones do PowerToys. |
+| Ajustar tema, opacidade e cores | Abra **Aparência**. Com opacidade abaixo de 100%, use a faixa superior de 10 pixels para acessar o menu. Fora do modo de edição, a barra de rolagem continua interativa e os demais cliques passam para o aplicativo de baixo. |
+| Mudar o período visível | Em **Histórico** (`F3`), escolha 30 s, 1 min, 2 min ou 5 min. |
+| Alterar a cadência de leitura | Em **Coleta**, escolha 100, 200, 500 ou 1.000 ms. O painel preserva até cinco minutos de histórico. O GPM da NVIDIA exige no mínimo 101 ms. |
 
 A coleta continua enquanto a janela estiver minimizada. Para mostrar o painel outra vez, clique no ícone do ARGOS perto do relógio. As preferências de gráficos, aparência e posição da janela ficam em `%LOCALAPPDATA%\ARGOS\dashboard-multi.cfg`. Layouts da versão 0.2.x podem ser reaproveitados na primeira abertura.
 
 ### Modo dropdown
 
-Em **Painel → Modo dropdown**, escolha um monitor e ative o modo. O painel fica recolhido no topo e abre quando você mantém o cursor na faixa de ativação. Use **Mostrar faixa de ativação** para encontrá-la, ajuste a posição e a largura ou configure um atalho global. **Fixar aberto** mantém o painel visível. Os gráficos e a coleta continuam ativos enquanto ele estiver recolhido.
+Em **Janela**, escolha o monitor e ative o modo dropdown. O painel fica recolhido no topo e abre quando o cursor permanece na faixa de ativação. Ajuste **Largura da faixa** de 5% a 100% do monitor e **Tempo para abrir** de imediato a 1 s, em passos de 50 ms. O padrão de abertura é 150 ms. Você também pode configurar um atalho global. **Fixar aberto** mantém o painel visível. Os gráficos e a coleta continuam ativos enquanto ele estiver recolhido.
 
 ## Métricas e permissões
 
@@ -109,17 +113,19 @@ Para temperatura e potência, o instalador provisiona o driver assinado **PawnIO
 
 Abra **Sensores → FPS → Aplicativo monitorado** para seguir o aplicativo em foco, selecionar um processo ou desativar a captura. A escolha do processo e a visibilidade dos gráficos são independentes. O ARGOS preserva o último aplicativo acompanhado enquanto você interage com o painel. O **Teto do gráfico** ajusta a escala, que começa em 360 FPS.
 
-A captura usa ETW para acompanhar chamadas `Present()` do DXGI e do Direct3D 9. A sessão requer privilégios de administrador ou uma conta no grupo **Performance Log Users**. Se o painel pedir elevação, use **Painel → Sempre abrir como administrador** para solicitar a confirmação do Windows a cada sessão. [Permissões do ETW](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-starttracew#return-value)
+A captura usa ETW para acompanhar chamadas `Present()` do DXGI e do Direct3D 9. A sessão requer privilégios de administrador ou uma conta no grupo **Performance Log Users**. Se o painel pedir elevação, use **Preferências → Sempre abrir como administrador** para solicitar a confirmação do Windows a cada sessão. [Permissões do ETW](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-starttracew#return-value)
 
 | Gráfico | O que mede |
 | --- | --- |
 | **FPS do aplicativo** | Taxa das apresentações bem-sucedidas na cadeia de apresentação mais ativa do processo, numa janela de até 1 s. |
+| **FPS 1% Low** | Inverso do tempo médio dos 1% de intervalos mais lentos em até 10 s. Requer ao menos 100 intervalos da mesma cadeia. |
+| **GPU Busy** | Média de tempo ocupado pelos pacotes de GPU correlacionados às apresentações, em ms por intervalo entre apresentações. Depende dos eventos fornecidos pelo driver. |
 | **Intervalo entre quadros (pico)** | Maior intervalo entre os inícios de duas chamadas `Present()` em cada janela de amostragem. Eventos entregues em lote pelo ETW entram no histórico pelo horário do evento. |
 | **Tempo em Present() (pico)** | Maior tempo que a thread passou dentro da chamada `Present()` em cada janela de amostragem. |
 
-O Windows pode entregar os eventos de apresentação em lotes. Entre lotes, o mostrador mantém o último valor enquanto a captura confirma atividade. O ARGOS preserva os horários dos eventos, sem repetir pontos na curva ou nas estatísticas. Quando a captura indica uma pausa, o mostrador volta a exibir um traço.
+Em **Sensores → FPS**, confira **Avanço da curva** após cinco segundos de captura. A 200 ms, o painel solicita até cinco atualizações por segundo. O FPS mantém a média móvel de um segundo. O Windows pode entregar os eventos de apresentação em lotes. Entre lotes, o mostrador mantém o último valor enquanto a captura confirma atividade. O ARGOS preserva os horários dos eventos, sem repetir pontos na curva ou nas estatísticas. Quando a captura indica uma pausa, o mostrador volta a exibir um traço.
 
-Essas leituras descrevem as apresentações feitas pelo aplicativo. A contagem de quadros efetivamente exibidos, a geração de quadros pelo driver e o tempo de GPU por quadro exigem outras fontes de eventos.
+Essas leituras descrevem as apresentações feitas pelo aplicativo. A contagem de quadros efetivamente exibidos e a geração de quadros pelo driver exigem outras fontes de eventos. GPU Busy é uma média e pode ficar indisponível dependendo do agendamento da GPU.
 
 O intervalo do painel define a frequência solicitada de coleta. O tempo da consulta, a resolução dos contadores, os drivers e a entrega de eventos podem limitar a frequência efetiva. A descoberta de dispositivos e a renovação de DNS têm ritmos próprios.
 
@@ -129,6 +135,7 @@ O intervalo do painel define a frequência solicitada de coleta. O tempo da cons
 - **NVIDIA e AMD Radeon.** O ARGOS usa NVML e ADLX dos respectivos drivers. Na Radeon, lê as métricas atuais diretamente e mantém o histórico no próprio ARGOS. Em Radeon, o painel mostra **RAM compartilhada da GPU** em um gráfico próprio e usa os contadores do Windows para os motores de vídeo, inclusive quando codificação e decodificação compartilham um motor. O Windows pode expor esses contadores apenas depois que um aplicativo começar a usá-los. [NVIDIA NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html) · [AMD ADLX](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/performance-monitoring/iadlxgpumetrics/) · [Motores de GPU no Windows](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ne-d3dkmdt-dxgk_engine_type)
 - **Ping do aplicativo.** Em **Sensores → Rede → Ping**, o ARGOS acompanha o aplicativo definido no menu de FPS ou segue o aplicativo em foco. A descoberta do destino por ETW pode exigir privilégios de administrador. A coleta segue o intervalo do painel e usa o RTT fornecido pelo Windows para TCP ou uma sonda ICMP para o IP observado no tráfego UDP. Quando o Windows não registra uma nova medição de RTT TCP, o gráfico deixa uma lacuna. O IP mostrado pode ser de um jogador, relay ou servidor. O menu **Rede** mostra o destino, o método e o motivo de indisponibilidade. [RTT do TCP no Windows](https://learn.microsoft.com/en-us/windows/win32/api/tcpestats/ns-tcpestats-tcp_estats_path_rod_v0) · [Sondagem ICMP](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/)
 - **Ping personalizado.** Em **Sensores → Rede → Ping personalizado → Editar endereços…**, adicione até quatro destinos IPv4, IPv6 ou nomes de host, um por linha. O gráfico mostra uma curva por destino. Cada destino ativo recebe até cinco sondagens ICMP por segundo em 200 ms ou dez em 100 ms. O ARGOS aguarda o fim da sondagem anterior antes de iniciar a próxima para o mesmo destino. Destinos sem resposta deixam lacunas. Se a renovação do DNS falhar, as sondagens daquele nome ficam suspensas até uma nova resolução bem-sucedida.
+- **Jitter e perda de respostas.** O painel considera as últimas 30 tentativas ICMP. O jitter mede a variação absoluta média entre respostas consecutivas. A perda considera expirações e exclui erros locais e de DNS. O resultado descreve as sondagens ICMP. O RTT de TCP não fornece essa taxa.
 - **Download e upload.** Selecione o adaptador físico em **Sensores → Rede → Interface de rede**. As taxas em Mbps incluem todo o tráfego da interface, inclusive o da rede local. A escala usa a velocidade do link, quando informada pelo Windows, ou o maior valor do histórico. Trocar de interface reinicia o histórico dessas taxas. [Contadores de interface](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2)
 - **Armazenamento.** Em **Sensores → Armazenamento**, selecione os volumes locais, como `C:` e `D:`. Leitura e escrita usam MiB/s. Atividade indica a fração do tempo em operações de E/S. Espaço ocupado indica a fração da capacidade em uso. [Contadores de E/S](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ns-ntdddisk-_disk_performance) · [Capacidade do volume](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskspaceinformationw)
 

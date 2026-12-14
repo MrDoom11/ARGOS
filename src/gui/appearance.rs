@@ -77,7 +77,7 @@ impl Theme {
                 selected: rgb(47, 47, 47),
                 separator: rgb(63, 63, 63),
                 border: rgb(74, 74, 74),
-                accent: rgb(96, 205, 255),
+                accent: rgb(255, 255, 255),
                 text: rgb(244, 244, 244),
                 disabled: rgb(160, 160, 160),
                 icon: rgb(213, 213, 213),
@@ -87,7 +87,7 @@ impl Theme {
                 selected: rgb(236, 236, 236),
                 separator: rgb(221, 221, 221),
                 border: rgb(210, 210, 210),
-                accent: rgb(0, 103, 192),
+                accent: rgb(16, 16, 16),
                 text: rgb(26, 26, 26),
                 disabled: rgb(103, 103, 103),
                 icon: rgb(62, 62, 62),
@@ -144,8 +144,19 @@ pub(super) fn is_click_through(hwnd: HWND) -> bool {
 }
 
 pub(super) fn set_layered(hwnd: HWND, layered: bool) -> bool {
+    configure_layered(hwnd, layered, false)
+}
+
+pub(super) fn configure_layered(hwnd: HWND, layered: bool, interactive: bool) -> bool {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let next = (style & !LAYERED_STYLES) | if layered { LAYERED_STYLES } else { 0 };
+    let next = (style & !LAYERED_STYLES)
+        | if !layered {
+            0
+        } else if interactive {
+            WS_EX_LAYERED
+        } else {
+            LAYERED_STYLES
+        };
     if next != style {
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);

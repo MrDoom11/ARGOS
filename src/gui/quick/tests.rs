@@ -1,0 +1,366 @@
+use super::*;
+
+fn sample() -> Window {
+    let mut board = Board::new([CPU_USAGE_INDEX, FRAME_SENSOR_START, RAM_USED_INDEX]);
+    board.columns = 6;
+    board.rows = 4;
+    board.refresh_ms = 200;
+    board.set_alias(CPU_USAGE_INDEX, "Núcleo & carga");
+    let monitor = Monitor::idle(Vec::new(), 200, board.cpu_metrics());
+    let mut app = Window::new(monitor, board, 96, Source::PortableExact);
+    let mut snapshot = dropdown_mode::native_tests::test_snapshot();
+    snapshot.metrics[CPU_USAGE_INDEX].name = "Uso da CPU";
+    snapshot.metrics[RAM_USED_INDEX].name = "Memória em uso";
+    snapshot.metrics[FRAME_SENSOR_START].name = "FPS do aplicativo";
+    app.update_snapshot(Some(Arc::new(snapshot)));
+    app
+}
+
+#[test]
+fn grid_and_position_commands_cover_the_last_slot_without_overlap() {
+    let mut app = sample();
+    let mut model = Model::new(Page::Grid, 0);
+    let layout = model.build(&app, null_mut());
+    assert_eq!(
+        layout
+            .items
+            .iter()
+            .filter(|i| matches!(i.action, Action::Grid(..)))
+            .count(),
+        100
+    );
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.action == Action::Grid(10, 10) && i.rect.bottom <= BOTTOM)
+    );
+    app.board.columns = 10;
+    app.board.rows = 10;
+    model.navigate(Page::Move);
+    let layout = model.build(&app, null_mut());
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.action == Action::Cmd(MOVE_PANEL_FIRST + 99) && i.text == "100")
+    );
+    assert!(app.apply_selection(MOVE_PANEL_FIRST + 99, Some(0)));
+    assert_eq!(app.board.panels[99], [CPU_USAGE_INDEX]);
+    assert!(!app.apply_selection(RENAME_FIRST, Some(99)));
+    assert_eq!(app.board.panels.len(), 100);
+}
+
+#[test]
+fn occupied_destination_cannot_turn_move_into_deactivation() {
+    let state = RefCell::new(sample());
+    for page in [Page::Sensors, Page::Search] {
+        let mut model = Model::new(page, 0);
+        model.target = Some(99);
+        assert!(!model.cancel_filled_target(&state.borrow()));
+        assert_eq!(model.target, Some(99));
+
+        // An edit such as Undo has restored a sensor to the requested slot.
+        assert!(state.borrow_mut().board.move_panel(0, 99));
+        let before = state.borrow().board.clone();
+        model.execute(null_mut(), &state, Action::Add(FRAME_SENSOR_START));
+        assert_eq!(model.page, Page::Root);
+        assert_eq!(model.target, None);
+        assert_eq!(state.borrow().board, before);
+        assert!(!state.borrow().history.available(UNDO));
+        assert!(state.borrow_mut().board.move_panel(99, 0));
+    }
+}
+
+#[test]
+fn find_original_and_custom_name_and_edit_an_individual_list_item() {
+    let mut app = sample();
+    let mut model = Model::new(Page::Search, 0);
+    for query in ["nucleo", "uso da cpu"] {
+        model.filter = query.into();
+        let layout = model.build(&app, null_mut());
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|i| i.action == Action::Rename(CPU_USAGE_INDEX))
+        );
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|i| i.action == Action::Add(CPU_USAGE_INDEX) && i.selected)
+        );
+    }
+    assert!(app.board.group(2, 0));
+    model.sensor = Some(CPU_USAGE_INDEX);
+    model.navigate(Page::Cell);
+    let layout = model.build(&app, null_mut());
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.action == Action::Rename(RAM_USED_INDEX))
+    );
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.action == Action::Rename(CPU_USAGE_INDEX))
+    );
+}
+
+fn view(app: &Window, model: &Model) -> RefCell<Popup> {
+    RefCell::new(Popup {
+        placement: Placement::default(),
+        layout: model.build(app, null_mut()),
+        theme: Theme::Dark,
+        fonts: draw::Fonts::new(96),
+        buffer: BackBuffer::default(),
+        dpi: 96,
+        width: LEFT + RIGHT,
+        scroll: 0,
+        hover: None,
+        pressed: None,
+        pending: None,
+        closed: false,
+        paused: false,
+    })
+}
+
+#[test]
+fn editing_is_reachable_from_root_and_sliders_only_commit_on_release() {
+    let app = sample();
+    let root = Model::new(Page::Root, 0).build(&app, null_mut());
+    let edit = root
+        .items
+        .iter()
+        .find(|i| i.action == Action::Cmd(EDIT_GRID))
+        .unwrap();
+    assert_eq!(edit.text, "Editar grade");
+    assert!(edit.enabled() && finish(edit.action));
+    for (page, track) in [
+        (Page::Window, Track::Width),
+        (Page::Window, Track::Dwell),
+        (Page::Look, Track::Opacity),
+    ] {
+        let cell = view(&app, &Model::new(page, 0));
+        let mut popup = cell.borrow_mut();
+        let pos = popup
+            .layout
+            .items
+            .iter()
+            .position(|i| i.action == Action::Slide(track))
+            .unwrap();
+        let rect = popup.layout.items[pos].rect;
+        assert!(rect.top >= popup.layout.top && rect.bottom <= BOTTOM);
+        let (min, max) = track.limits();
+        for value in min..=max {
+            assert_eq!(track.value_at(rect, track.thumb(rect, value)), value);
+        }
+        let point = |x| {
+            packed_point(POINT {
+                x,
+                y: rect.top + 10,
+            })
+        };
+        popup.mouse(WM_LBUTTONDOWN, point(rect.left));
+        assert_eq!(popup.layout.items[pos - 1].hint, track.label(min));
+        popup.mouse(WM_MOUSEMOVE, point(rect.right + 50));
+        assert_eq!(popup.layout.items[pos - 1].hint, track.label(max));
+        assert!(popup.pending.is_none());
+        popup.mouse(WM_LBUTTONUP, point(rect.right + 50));
+        assert_eq!(popup.pending, Some(Action::Commit(track, max)));
+        drop(popup);
+        cell.borrow_mut().hover = Some(pos);
+        let msg = MSG {
+            wParam: VK_LEFT as WPARAM,
+            ..Default::default()
+        };
+        assert!(key(null_mut(), std::ptr::dangling_mut(), &msg, &cell));
+        assert_eq!(cell.borrow().pending, Some(Action::Commit(track, max - 1)));
+    }
+}
+
+#[test]
+fn native_popup_routes_mouse_and_edit_changes_and_releases_its_window() {
+    let app = sample();
+    let cell = view(&app, &Model::new(Page::Grid, 0));
+    let (guard, edit) = popup(null_mut(), &cell).unwrap();
+    let hwnd = guard.0;
+    let rect = cell
+        .borrow()
+        .layout
+        .items
+        .iter()
+        .find(|i| i.action == Action::Grid(10, 10))
+        .unwrap()
+        .rect;
+    let point = packed_point(POINT {
+        x: rect.left + 3,
+        y: rect.top + 3,
+    });
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, point);
+        assert_eq!(cell.borrow_mut().pending.take(), Some(Action::Grid(10, 10)));
+        SetWindowTextW(edit, w!("CPU"));
+        assert_eq!(
+            cell.borrow_mut().pending.take(),
+            Some(Action::Go(Page::Search))
+        );
+        drop(guard);
+        assert_eq!(IsWindow(hwnd), 0);
+        assert_eq!(IsWindow(edit), 0);
+    }
+}
+
+#[test]
+fn active_sensor_categories_stay_pinned_while_scrolling() {
+    let mut app = sample();
+    let mut model = Model::new(Page::Sensors, 0);
+    app.board.panels = (CPU_USAGE_INDEX..=CUSTOM_LOSS).map(|id| vec![id]).collect();
+    let cell = view(&app, &model);
+    let mut pop = cell.borrow_mut();
+    pop.scroll = pop.layout.limit();
+    assert!(pop.scroll > 0);
+    let tab = pop.hit(POINT { x: 305, y: 65 }).unwrap();
+    assert_eq!(pop.layout.items[tab].action, Action::Filter(0));
+    model.navigate(Page::Cell);
+    model.sensor = Some(CPU_USAGE_INDEX);
+    let layout = model.build(&app, null_mut());
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|it| it.action == Action::Rename(CPU_USAGE_INDEX))
+    );
+}
+
+#[test]
+fn active_groups_follow_grid_slots_and_collapse_without_editing_the_board() {
+    let mut app = sample();
+    assert!(app.board.group(2, 0));
+    app.board.toggle(LOW_INDEX, 0);
+    assert!(app.board.merge(2, 1));
+    assert!(app.board.move_panel(1, 99));
+    let state = RefCell::new(app);
+    let before = state.borrow().board.clone();
+    let mut model = Model::new(Page::Sensors, 0);
+    let build = |m: &Model| m.build(&state.borrow(), null_mut());
+    let layout = build(&model);
+    let titles = layout
+        .items
+        .iter()
+        .filter(|i| i.style == Style::GroupHeader)
+        .map(|i| i.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, ["Célula 01  ·  Lista", "Célula 100  ·  Curvas"]);
+    let members = |l: &model::Layout| {
+        l.items
+            .iter()
+            .filter_map(|it| match it.action {
+                Action::Edit(id) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        members(&layout),
+        [
+            CPU_USAGE_INDEX,
+            RAM_USED_INDEX,
+            FRAME_SENSOR_START,
+            LOW_INDEX
+        ]
+    );
+    model.execute(null_mut(), &state, Action::Fold(CPU_USAGE_INDEX));
+    assert_eq!(members(&build(&model)), [FRAME_SENSOR_START, LOW_INDEX]);
+    model.execute(null_mut(), &state, Action::FoldAll(true));
+    assert!(members(&build(&model)).is_empty());
+    model.execute(null_mut(), &state, Action::FoldAll(false));
+    assert_eq!(members(&build(&model)), members(&layout));
+    assert!(state.borrow().board == before);
+    assert!(!state.borrow().history.available(UNDO));
+}
+
+#[test]
+fn interactive_rows_and_sensor_tabs_have_icons() {
+    let app = sample();
+    let mut model = Model::new(Page::Root, 0);
+    model.sensor = Some(CPU_USAGE_INDEX);
+    for page in [
+        Page::Sensors,
+        Page::Grid,
+        Page::Look,
+        Page::Cell,
+        Page::Window,
+        Page::Settings,
+        Page::Updates,
+        Page::About,
+        Page::Process,
+        Page::Adapter,
+        Page::Colors,
+        Page::Group,
+        Page::Merge,
+        Page::Search,
+    ] {
+        model.page = page;
+        for category in 0..if page == Page::Sensors { 8 } else { 1 } {
+            model.category = category;
+            let layout = model.build(&app, null_mut());
+            for it in &layout.items {
+                if it.enabled()
+                    && (matches!(it.style, Style::Row | Style::GroupHeader)
+                        || matches!(it.action, Action::Filter(_)))
+                {
+                    assert!(it.icon.is_some(), "{page:?} / {}", it.text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_title_drag_moves_both_columns_and_right_click_restores_auto() {
+    let app = sample();
+    let cell = view(&app, &Model::new(Page::Sensors, 0));
+    let (guard, _) = popup(null_mut(), &cell).unwrap();
+    let hwnd = guard.0;
+    let work = work_area(POINT { x: 0, y: 0 });
+    let origin = POINT {
+        x: work.left + 10,
+        y: work.top + 10,
+    };
+    cell.borrow_mut().placement.automatic = origin;
+    position(hwnd, &cell);
+    let point = |x, y| packed_point(POINT { x, y });
+    let rect = || {
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut r);
+        }
+        r
+    };
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, 1, point(57, 22));
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, point(107, 57));
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, point(57, 22));
+    }
+    assert_eq!((rect().left, rect().top), (origin.x + 50, origin.y + 35));
+    assert!(cell.borrow().pending.is_none());
+    assert!(cell.borrow().placement.manual.is_some());
+    cell.borrow_mut().width = LEFT;
+    position(hwnd, &cell);
+    cell.borrow_mut().width = LEFT + RIGHT;
+    position(hwnd, &cell);
+    assert_eq!((rect().left, rect().top), (origin.x + 50, origin.y + 35));
+    unsafe {
+        SendMessageW(hwnd, WM_RBUTTONUP, 0, point(56, 24));
+    }
+    assert!(cell.borrow().placement.manual.is_none());
+    assert_eq!((rect().left, rect().top), (origin.x, origin.y));
+    assert!(!Placement::title(&cell.borrow(), POINT { x: 230, y: 25 }));
+    assert!(!Placement::title(&cell.borrow(), POINT { x: 100, y: 74 }));
+    assert!(Placement::title(&cell.borrow(), POINT { x: 354, y: 25 }));
+}

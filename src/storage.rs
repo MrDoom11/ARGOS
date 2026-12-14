@@ -22,7 +22,9 @@ pub(crate) const READ: u8 = 1;
 pub(crate) const WRITE: u8 = 1 << 1;
 pub(crate) const ACTIVE: u8 = 1 << 2;
 pub(crate) const SPACE: u8 = 1 << 3;
-const PERFORMANCE: u8 = READ | WRITE | ACTIVE;
+pub(crate) const READ_LATENCY: u8 = 1 << 4;
+pub(crate) const WRITE_LATENCY: u8 = 1 << 5;
+const PERFORMANCE: u8 = READ | WRITE | ACTIVE | READ_LATENCY | WRITE_LATENCY;
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,6 +138,8 @@ fn volume_name(root: &[u16]) -> String {
 pub(crate) struct Sample {
     pub(crate) read_bytes_per_sec: Option<f64>,
     pub(crate) write_bytes_per_sec: Option<f64>,
+    pub(crate) read_ms: Option<f64>,
+    pub(crate) write_ms: Option<f64>,
     pub(crate) active_percent: Option<f64>,
     pub(crate) used_percent: Option<f64>,
 }
@@ -330,6 +334,10 @@ struct Counters {
     device: Device,
     read: u64,
     written: u64,
+    read_time: i64,
+    write_time: i64,
+    reads: u32,
+    writes: u32,
     idle: u64,
     captured: Instant,
 }
@@ -350,6 +358,10 @@ impl Counters {
             },
             read: data.BytesRead.try_into().ok()?,
             written: data.BytesWritten.try_into().ok()?,
+            read_time: data.ReadTime,
+            write_time: data.WriteTime,
+            reads: data.ReadCount,
+            writes: data.WriteCount,
             idle: data.IdleTime.try_into().ok()?,
             captured,
         })
@@ -381,9 +393,31 @@ impl Counters {
                 .checked_sub(previous.idle)
                 .filter(|_| mask & ACTIVE != 0)
                 .map(|idle| (100.0 * (1.0 - idle as f64 / elapsed_100ns)).clamp(0.0, 100.0)),
+            read_ms: latency(
+                mask & READ_LATENCY != 0,
+                self.read_time,
+                previous.read_time,
+                self.reads,
+                previous.reads,
+            ),
+            write_ms: latency(
+                mask & WRITE_LATENCY != 0,
+                self.write_time,
+                previous.write_time,
+                self.writes,
+                previous.writes,
+            ),
             used_percent: None,
         }
     }
+}
+
+// DISK_PERFORMANCE accumulates service time in 100 ns units. Idle is not a zero-ms I/O.
+fn latency(enabled: bool, ticks: i64, previous: i64, count: u32, prior: u32) -> Option<f64> {
+    if !enabled || previous < 0 || ticks < previous || count <= prior {
+        return None;
+    }
+    Some((ticks - previous) as f64 / (count - prior) as f64 / 10_000.0)
 }
 
 fn used_percent(root: &[u16]) -> Option<f64> {
@@ -422,6 +456,16 @@ impl Drop for CriticalErrorMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_latency_requires_completed_io_and_monotonic_counters() {
+        assert_eq!(latency(true, 60_000, 10_000, 7, 5), Some(2.5));
+        assert_eq!(latency(true, 0, 0, 1, 0), Some(0.0));
+        assert_eq!(latency(true, 0, 0, 0, 0), None);
+        assert_eq!(latency(true, 5, 6, 8, 6), None);
+        assert_eq!(latency(true, 50, 6, 1, 6), None);
+        assert_eq!(latency(false, 50, 6, 8, 6), None);
+    }
 
     #[test]
     fn disk_rates_use_monotonic_time_when_the_system_clock_moves_back() {
