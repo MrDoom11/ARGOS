@@ -62,6 +62,14 @@ impl Template {
         rect: [u16; 4],
         title: &str,
     ) {
+        self.control(&[0xffff, class], id, style, rect, title);
+    }
+
+    pub(super) fn trackbar(&mut self, id: u16, rect: [u16; 4]) {
+        self.control(&wide("msctls_trackbar32"), id, WS_TABSTOP, rect, "");
+    }
+
+    fn control(&mut self, class: &[u16], id: u16, style: u32, rect: [u16; 4], title: &str) {
         let words = &mut self.0;
         words[4] += 1;
         if !words.len().is_multiple_of(2) {
@@ -70,7 +78,8 @@ impl Template {
         let style = style | WS_CHILD | WS_VISIBLE;
         words.extend([style as u16, (style >> 16) as u16, 0, 0]);
         words.extend(rect);
-        words.extend([id, 0xffff, class]);
+        words.push(id);
+        words.extend_from_slice(class);
         words.extend(title.encode_utf16().chain([0, 0]));
     }
 

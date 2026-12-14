@@ -321,6 +321,9 @@ pub struct Nvml {
     power_constraints: Symbol<DevicePair>,
     clock: Symbol<DeviceSelectorValue>,
     max_clock: Symbol<DeviceSelectorValue>,
+    pcie: Symbol<DeviceSelectorValue>,
+    reasons: Symbol<DeviceValue<u64>>,
+    supported_reasons: Symbol<DeviceValue<u64>>,
     encoder: Symbol<DevicePair>,
     decoder: Symbol<DevicePair>,
     gpm_support: Symbol<DeviceValue<GpmSupport>>,
@@ -349,7 +352,20 @@ impl Nvml {
                 driver_model = library.symbol(c"nvmlDeviceGetDriverModel");
             }
 
+            let mut reasons: Symbol<DeviceValue<u64>> =
+                library.symbol(c"nvmlDeviceGetCurrentClocksEventReasons");
+            if reasons.function.is_none() {
+                reasons = library.symbol(c"nvmlDeviceGetCurrentClocksThrottleReasons");
+            }
+            let mut supported_reasons: Symbol<DeviceValue<u64>> =
+                library.symbol(c"nvmlDeviceGetSupportedClocksEventReasons");
+            if supported_reasons.function.is_none() {
+                supported_reasons = library.symbol(c"nvmlDeviceGetSupportedClocksThrottleReasons");
+            }
             Ok(Self {
+                pcie: library.symbol(c"nvmlDeviceGetPcieThroughput"),
+                reasons,
+                supported_reasons,
                 shutdown,
                 count,
                 by_index,
@@ -534,6 +550,18 @@ impl<'a> Device<'a> {
 
     pub(crate) fn max_memory_clock_mhz(&self) -> Result<u32, Error> {
         self.selector_value(self.nvml.max_clock, CLOCK_MEMORY)
+    }
+
+    pub(crate) fn pcie_mib(&self, rx: bool) -> Result<f64, Error> {
+        // NVML_PCIE_UTIL_TX_BYTES = 0, RX_BYTES = 1. NVML returns KiB/s.
+        self.selector_value(self.nvml.pcie, u32::from(rx))
+            .map(|kb| f64::from(kb) / 1024.0)
+    }
+
+    pub(crate) fn clock_limits(&self) -> Result<(u64, u64), Error> {
+        let supported = self.value(self.nvml.supported_reasons, 0)?;
+        let current = self.value(self.nvml.reasons, 0)?;
+        Ok((supported, current))
     }
 
     pub fn encoder_utilization(&self) -> Result<MediaUtilization, Error> {

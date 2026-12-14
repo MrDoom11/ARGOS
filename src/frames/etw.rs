@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io;
 use std::marker::PhantomData;
 use std::mem::{offset_of, size_of};
@@ -19,18 +20,20 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS,
     ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
     EVENT_FILTER_TYPE_EVENT_ID, EVENT_FILTER_TYPE_PID, EVENT_HEADER_FLAG_32_BIT_HEADER,
-    EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_INDEPENDENT_SESSION_MODE, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
-    EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
-    ProcessTrace, StartTraceW, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
+    EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_INDEPENDENT_SESSION_MODE, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
+    TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::core::{GUID, w};
 
 // Microsoft-Windows-DXGI and Microsoft-Windows-D3D9 manifest events, also used by PresentMon.
+const DXGKRNL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
 const DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const D3D9: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
 const LOST_EVENT: GUID = GUID::from_u128(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
@@ -72,6 +75,9 @@ pub(super) struct PresentEvent {
 
 pub(super) struct Capture {
     events: Receiver<PresentEvent>,
+    gpu: Receiver<(u64, u64)>,
+    gpu_enabled: bool,
+    gpu_loss: Arc<AtomicBool>,
     loss: Arc<AtomicBool>,
     ticks_per_second: u64,
     trace: PROCESSTRACE_HANDLE,
@@ -96,7 +102,12 @@ impl Capture {
 
         let (sender, events) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let loss = Arc::new(AtomicBool::new(false));
+        let (gpu_sender, gpu) = mpsc::sync_channel(16384);
+        let gpu_loss = Arc::new(AtomicBool::new(false));
         let context = Context {
+            gpu: gpu_sender,
+            gpu_loss: Arc::clone(&gpu_loss),
+            packets: Packets::default(),
             pid,
             events: sender,
             loss: Arc::clone(&loss),
@@ -119,12 +130,62 @@ impl Capture {
 
         Ok(Self {
             events,
+            gpu,
+            gpu_enabled: false,
+            gpu_loss,
             loss,
             ticks_per_second: frequency as u64,
             trace,
             session: Some(session),
             worker: Some(worker),
         })
+    }
+
+    pub(super) fn configure_gpu(&mut self, enabled: bool) {
+        if enabled == self.gpu_enabled {
+            return;
+        }
+        self.gpu_enabled = enabled;
+        let Some(session) = &self.session else {
+            return;
+        };
+        if enabled {
+            // GPU completion interrupts do not have the submitting PID.
+            // Failure here must leave the normal DXGI/D3D9 capture operational.
+            let _ = session.enable(0, &DXGKRNL, [175, 177, 178, 180]);
+        } else {
+            unsafe {
+                EnableTraceEx2(session.handle, &DXGKRNL,
+                windows_sys::Win32::System::Diagnostics::Etw::EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+                0, 0, 0, 0, null())
+            };
+        }
+    }
+
+    pub(super) fn drain_gpu(&self, mut push: impl FnMut(u64, u64)) -> bool {
+        for (start, end) in self.gpu.try_iter().take(16384) {
+            if self.gpu_enabled {
+                push(start, end);
+            }
+        }
+        self.gpu_loss.swap(false, Ordering::Relaxed)
+    }
+
+    // Flush only our own session. ProcessTrace consumes the buffer asynchronously.
+    pub(super) fn flush(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let mut properties = SessionProperties::new();
+        let result = unsafe {
+            ControlTraceW(
+                session.handle,
+                null(),
+                &raw mut properties.native,
+                EVENT_TRACE_CONTROL_FLUSH,
+            )
+        };
+        result == ERROR_SUCCESS
     }
 
     pub(super) fn try_recv(&self) -> Result<PresentEvent, TryRecvError> {
@@ -170,6 +231,7 @@ impl SessionProperties {
         native.LogFileMode = EVENT_TRACE_REAL_TIME_MODE
             | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
             | EVENT_TRACE_INDEPENDENT_SESSION_MODE;
+        // Whole seconds only. Keep automatic delivery as a fallback.
         native.FlushTimer = 1;
         native.LoggerNameOffset = offset_of!(Self, name) as u32;
         Self {
@@ -241,6 +303,11 @@ impl Session {
                 Type: EVENT_FILTER_TYPE_EVENT_ID,
             },
         ];
+        let filters = if pid == 0 {
+            &mut filters[1..]
+        } else {
+            &mut filters[..]
+        };
         let parameters = ENABLE_TRACE_PARAMETERS {
             Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
             EnableFilterDesc: filters.as_mut_ptr(),
@@ -253,7 +320,11 @@ impl Session {
                 provider,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                 TRACE_LEVEL_VERBOSE as u8,
-                PRESENT_KEYWORD,
+                if pid == 0 {
+                    0x4000_0000_0000_0001
+                } else {
+                    PRESENT_KEYWORD
+                },
                 0,
                 0,
                 &parameters,
@@ -324,8 +395,70 @@ impl Drop for SessionLock {
     }
 }
 
+// DxgKrnl manifest v1. Associate work by the (context, submit sequence)
+// of QueuePacket_Start. Never attribute system-wide GPU load to the game.
+#[derive(Default)]
+struct Packets {
+    submitted: HashMap<(u64, u32), Option<u64>>,
+}
+
+impl Packets {
+    fn record(
+        &mut self,
+        id: u16,
+        tick: u64,
+        target: bool,
+        width: usize,
+        data: &[u8],
+    ) -> Option<(u64, u64)> {
+        let u32_at = |at: usize| Some(u32::from_le_bytes(*data.get(at..)?.first_chunk()?));
+        let context = match width {
+            8 => u64::from_le_bytes(*data.first_chunk()?),
+            4 => u64::from(u32_at(0)?),
+            _ => return None,
+        };
+        let seq = match id {
+            178 | 180 => u32_at(width + 4)?,
+            175 => u32_at(width * 2 + 12)?,
+            177 => u32_at(width + 12)?,
+            _ => return None,
+        };
+        if seq == 0 || context == 0 {
+            return None;
+        }
+        let key = (context, seq);
+        match id {
+            178 if target => {
+                if self.submitted.len() >= 8192 {
+                    self.submitted.clear();
+                }
+                self.submitted.insert(key, None);
+            }
+            178 | 180 => {
+                self.submitted.remove(&key);
+            }
+            175 => {
+                if let Some(start) = self.submitted.get_mut(&key) {
+                    *start = Some(tick);
+                }
+            }
+            177 => {
+                let start = self.submitted.get_mut(&key)?.take()?;
+                if tick > start && matches!(u32_at(width + 16)?, 1 | 2) {
+                    return Some((start, tick));
+                }
+            }
+            _ => (),
+        }
+        None
+    }
+}
+
 struct Context {
     pid: u32,
+    gpu: SyncSender<(u64, u64)>,
+    gpu_loss: Arc<AtomicBool>,
+    packets: Packets,
     events: SyncSender<PresentEvent>,
     loss: Arc<AtomicBool>,
 }
@@ -368,13 +501,39 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let Some(record) = (unsafe { record.as_ref() }) else {
         return;
     };
-    let Some(context) = (unsafe { record.UserContext.cast::<Context>().as_ref() }) else {
+    let Some(context) = (unsafe { record.UserContext.cast::<Context>().as_mut() }) else {
         return;
     };
     let header = &record.EventHeader;
     let descriptor = &header.EventDescriptor;
     if same_provider(&header.ProviderId, &LOST_EVENT) && matches!(descriptor.Opcode, 32 | 33) {
         context.loss.store(true, Ordering::Relaxed);
+        context.packets.submitted.clear();
+        return;
+    }
+    if same_provider(&header.ProviderId, &DXGKRNL) {
+        if descriptor.Version != 1 || header.TimeStamp < 0 || record.UserData.is_null() {
+            return;
+        }
+        let width = match u32::from(header.Flags)
+            & (EVENT_HEADER_FLAG_32_BIT_HEADER | EVENT_HEADER_FLAG_64_BIT_HEADER)
+        {
+            EVENT_HEADER_FLAG_64_BIT_HEADER => 8,
+            EVENT_HEADER_FLAG_32_BIT_HEADER => 4,
+            _ => return,
+        };
+        let data =
+            unsafe { slice::from_raw_parts(record.UserData.cast(), record.UserDataLength.into()) };
+        if let Some(span) = context.packets.record(
+            descriptor.Id,
+            header.TimeStamp as u64,
+            header.ProcessId == context.pid,
+            width,
+            data,
+        ) && context.gpu.try_send(span).is_err()
+        {
+            context.gpu_loss.store(true, Ordering::Relaxed);
+        }
         return;
     }
     if header.ProcessId != context.pid {
@@ -457,6 +616,29 @@ fn status(code: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_is_matched_to_the_submitting_process_and_sequence() {
+        let mut p = Packets::default();
+        let mut payload = [0u8; 32];
+        payload[0] = 1;
+        payload[12] = 3;
+        payload[28] = 3;
+        payload[20] = 3;
+        payload[24] = 1;
+        for target in [false, true] {
+            p.record(178, 9, target, 8, &payload);
+            p.record(175, 10, false, 8, &payload);
+            assert_eq!(
+                p.record(177, 13, false, 8, &payload),
+                target.then_some((10, 13))
+            );
+            assert_eq!(p.record(177, 14, false, 8, &payload), None);
+            p.record(180, 15, false, 8, &payload);
+        }
+        assert!(p.submitted.is_empty());
+        assert_eq!(p.record(175, 20, false, 8, &payload[..27]), None);
+    }
 
     #[test]
     fn decodes_runtime_pointer_width_independently_of_argos() {

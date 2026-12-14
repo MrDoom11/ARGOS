@@ -48,6 +48,7 @@ use crate::watch::{
     STORAGE_SENSORS, Snapshot, storage_metric_template,
 };
 
+mod activation;
 mod appearance;
 mod autostart;
 mod board;
@@ -57,18 +58,25 @@ mod dialog;
 mod dropdown;
 mod dropdown_mode;
 mod fps_scale;
+mod history;
 mod hotkey;
 mod input_strip;
 mod menu;
 mod menu_style;
 mod ping_targets;
+mod quick;
+mod rename;
 mod scrollbar;
 mod startup;
 mod surface;
 mod tray;
 
+use crate::watch::{
+    BUSIEST_INDEX, CUSTOM_JITTER, CUSTOM_LOSS, GAME_JITTER, GAME_LOSS, LOW_INDEX, THERMAL_INDEX,
+    WHEA_INDEX,
+};
 use appearance::{Palette, Theme};
-use board::{Board, MAX_COLUMNS, MAX_ROWS, MAX_SLOTS};
+use board::{Board, Display, MAX_COLUMNS, MAX_ROWS, MAX_SLOTS};
 use menu::{Icon, Menu};
 use surface::{Background, Surface};
 
@@ -77,9 +85,15 @@ const TIMER: usize = 1;
 const TRAY_RETRY_TIMER: usize = 3;
 const PERIOD_FIRST: usize = 201;
 const RESET_SENSORS: usize = 205;
+
+const UNDO: usize = 207;
+const REDO: usize = 208;
+const RECOVER_LAYOUT: usize = 209;
 const COLUMNS_FIRST: usize = 301;
 const ROWS_FIRST: usize = 311;
 const SPLIT_PANEL: usize = 321;
+const DISPLAY_FIRST: usize = 390;
+const GROUP_FIRST: usize = 19900;
 const RESET_COLORS: usize = 322;
 const MOVE_WINDOW: usize = 331;
 const MINIMIZE_WINDOW: usize = 333;
@@ -107,7 +121,8 @@ const DROPDOWN_PIN: usize = 352;
 const DROPDOWN_HOTKEY: usize = 353;
 const DROPDOWN_CLEAR_HOTKEY: usize = 354;
 const DROPDOWN_ALIGNMENT_FIRST: usize = 360;
-const DROPDOWN_WIDTH_FIRST: usize = 370;
+const EDIT_GRID: usize = 355;
+const DROPDOWN_ACTIVATION: usize = 356;
 const THEME_DARK: usize = 380;
 const THEME_LIGHT: usize = 381;
 const FPS_CEILING_EDIT: usize = 382;
@@ -119,9 +134,9 @@ const DROPDOWN_ALIGNMENTS: [(u8, &str); 5] = [
     (75, "Entre centro e direita"),
     (100, "Direita"),
 ];
-const DROPDOWN_WIDTHS: [u8; 6] = [10, 20, 30, 50, 75, 100];
+
 const REFRESH_FIRST: usize = 401;
-const PAGE_FIRST: usize = 501;
+const PAGE_FIRST: usize = 500;
 const DROPDOWN_MONITOR_FIRST: usize = 600;
 const DROPDOWN_MONITOR_LIMIT: usize = 64;
 const GPU_AUTO: usize = 700;
@@ -136,9 +151,15 @@ const SENSOR_FIRST: usize = 1000;
 const MERGE_FIRST: usize = 10000;
 const COLOR_FIRST: usize = 10100;
 const MOVE_PANEL_FIRST: usize = 20000;
-const FRAME_TARGET_FOREGROUND: usize = 20100;
-const FRAME_TARGET_OFF: usize = 20101;
-const FRAME_TARGET_FIRST: usize = 20102;
+const RENAME_FIRST: usize = MOVE_PANEL_FIRST + MAX_SLOTS;
+const FRAME_TARGET_FOREGROUND: usize = RENAME_FIRST + (MERGE_FIRST - SENSOR_FIRST);
+const FRAME_TARGET_OFF: usize = FRAME_TARGET_FOREGROUND + 1;
+const FRAME_TARGET_FIRST: usize = FRAME_TARGET_OFF + 1;
+const _: () = {
+    assert!(PAGE_FIRST + MAX_SLOTS <= DROPDOWN_MONITOR_FIRST);
+    assert!(COLUMNS_FIRST + MAX_COLUMNS <= ROWS_FIRST && ROWS_FIRST + MAX_ROWS <= SPLIT_PANEL);
+    assert!(MERGE_FIRST + MAX_SLOTS <= COLOR_FIRST && GROUP_FIRST + MAX_SLOTS <= MOVE_PANEL_FIRST);
+};
 const FRAME_SENSORS: std::ops::Range<usize> = FRAME_SENSOR_START..FRAME_SENSOR_START + SENSOR_COUNT;
 const PERIODS: [(u64, &str); 4] = [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")];
 const SERIES: [COLORREF; 16] = [
@@ -189,7 +210,8 @@ pub(crate) fn run(
         |index| vec![Selection::Index(index)],
     );
     let monitor = Monitor::start(selections, refresh_ms, board.cpu_metrics())?;
-    monitor.set_game_latency_enabled(board.contains(GAME_LATENCY_INDEX));
+    monitor.set_diagnostics(|id| board.contains(id));
+    monitor.set_game_latency_enabled(board.game_enabled());
     monitor.set_custom_ping_targets(board.active_ping_targets());
     monitor.set_network_interface(board.network_interface, board.network_enabled());
     monitor.set_storage_selection(board.storage_selection());
@@ -304,7 +326,12 @@ pub(crate) fn run(
         }
         if message.message == WM_KEYDOWN
             && unsafe { GetAncestor(message.hwnd, GA_ROOT) } == hwnd
-            && keyboard(hwnd, &state, message.wParam as u16)
+            && keyboard(
+                hwnd,
+                &state,
+                message.wParam as u16,
+                message.lParam & (1 << 30) != 0,
+            )
         {
             continue;
         }
@@ -615,6 +642,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_LBUTTONUP => {
                 let mut point = message_point(lp);
+                if state.try_borrow().is_ok_and(|app| {
+                    app.editing_grid
+                        && app.drag.is_none()
+                        && dropdown::contains(app.done_button(client(hwnd)), point)
+                }) {
+                    set_grid_edit(hwnd, state, false);
+                    return 0;
+                }
                 let clicked_menu = state.try_borrow().is_ok_and(|app| {
                     !app.move_armed
                         && app.drag.is_none()
@@ -799,7 +834,7 @@ fn start_drag(hwnd: HWND, state: &RefCell<Window>, point: POINT) {
         let Some(source) = app.panel_at(client(hwnd), point) else {
             return false;
         };
-        if app.snapshot.is_none() || !app.panel_is_occupied(source) || app.drag.is_some() {
+        if app.snapshot.is_none() || app.drag.is_some() {
             return false;
         }
         app.drag = Some(PanelDrag {
@@ -851,6 +886,11 @@ fn finish_drag(hwnd: HWND, state: &RefCell<Window>, point: POINT) {
             edit_board(hwnd, state, |app| app.place_panel(drag.source, target));
         }
         invalidate(hwnd);
+    } else if drag.target == Some(drag.source) {
+        let mut screen = point;
+        if unsafe { ClientToScreen(hwnd, &mut screen) } != 0 {
+            show_options(hwnd, state, screen, MenuSection::Cell);
+        }
     }
 }
 
@@ -884,9 +924,27 @@ fn release_mouse(hwnd: HWND) {
     }
 }
 
-fn keyboard(hwnd: HWND, state: &RefCell<Window>, key: u16) -> bool {
+fn keyboard(hwnd: HWND, state: &RefCell<Window>, key: u16, repeated: bool) -> bool {
+    if quick::search_key(key) && !appearance::high_contrast() {
+        if !repeated && state.try_borrow().is_ok_and(|app| app.open_menu.is_none()) {
+            cancel_window_move(state);
+            cancel_drag(hwnd, state);
+            quick::show(hwnd, state, menu_center(hwnd), MenuSection::All, true);
+        }
+        return true;
+    }
+    if let Some(choice) = history::shortcut(key) {
+        if !repeated {
+            history::step(hwnd, state, choice);
+        }
+        return true;
+    }
     let section = match key {
-        VK_ESCAPE => return cancel_window_move(state) || cancel_drag(hwnd, state),
+        VK_ESCAPE => {
+            return cancel_window_move(state)
+                || cancel_drag(hwnd, state)
+                || set_grid_edit(hwnd, state, false);
+        }
         VK_F2 => MenuSection::Sensors,
         VK_F3 => MenuSection::Period,
         VK_F4 => MenuSection::Grid,
@@ -986,7 +1044,7 @@ fn sync_scrollbar(hwnd: HWND, state: &RefCell<Window>) {
             total_rows: app.total_rows(),
             visible_rows: app.board.rows,
             first_row: app.scroll_row,
-            layered: appearance::is_click_through(hwnd),
+            layered: appearance::is_layered(hwnd),
             theme: app.board.appearance.theme,
         }
     });
@@ -1049,7 +1107,7 @@ fn sync_scrollbar_overlay(hwnd: HWND, state: &RefCell<Window>) {
         Some((
             app.scrollbar_overlay.as_ref()?.hwnd(),
             app.scrollbar_state
-                .filter(|scrollbar| scrollbar.layered && appearance::is_click_through(hwnd))
+                .filter(|scrollbar| scrollbar.layered && appearance::is_layered(hwnd))
                 .map(|scrollbar| scrollbar.position),
         ))
     }) else {
@@ -1070,6 +1128,7 @@ fn sync_input_strip(hwnd: HWND, state: &RefCell<Window>) {
 
 #[derive(Clone, Copy)]
 enum MenuSection {
+    Cell,
     All,
     Sensors,
     Period,
@@ -1109,6 +1168,9 @@ fn show_options(hwnd: HWND, state: &RefCell<Window>, screen: POINT, section: Men
     {
         return;
     }
+    if !appearance::high_contrast() && quick::show(hwnd, state, screen, section, false) {
+        return;
+    }
     let processes = if section.has_sensor_controls() {
         visible_processes()
     } else {
@@ -1124,7 +1186,7 @@ fn show_options(hwnd: HWND, state: &RefCell<Window>, screen: POINT, section: Men
             return;
         };
         let mut point = screen;
-        let panel = if matches!(section, MenuSection::All)
+        let panel = if matches!(section, MenuSection::All | MenuSection::Cell)
             && unsafe { ScreenToClient(hwnd, &mut point) } != 0
         {
             if appearance::is_click_through(hwnd) && (0..input_strip::HEIGHT).contains(&point.y) {
@@ -1205,17 +1267,24 @@ fn options_menu(
 ) -> Option<Menu> {
     let menu = Menu::new()?;
     match section {
+        MenuSection::Cell => app.panel_menu(&menu, app.snapshot.as_ref()?, panel?, true),
         MenuSection::Sensors => app.sensor_menu(&menu, processes),
         MenuSection::Period => app.period_menu(&menu),
         MenuSection::Grid => app.grid_menu(&menu),
         MenuSection::All => {
+            menu.item_icon_checked(
+                EDIT_GRID,
+                app.edit_grid_label(),
+                Icon::Grid,
+                app.editing_grid,
+            );
             if app.snapshot_is_stale(Instant::now()) {
                 menu.label_icon("Coleta atrasada", Icon::Error);
             }
             if let Some(index) = panel
                 && let Some(snapshot) = &app.snapshot
             {
-                menu.group_icon("Gráfico", Icon::Layers, |items| {
+                menu.group_icon("Mostrador", Icon::Layers, |items| {
                     app.panel_menu(items, snapshot, index, !appearance::is_click_through(hwnd));
                 });
                 menu.separator();
@@ -1226,6 +1295,8 @@ fn options_menu(
             menu.group_icon("Painel", Icon::Grid, |items| {
                 app.panel_settings_menu(hwnd, items, displays)
             });
+            menu.separator();
+            app.history.items(&menu);
             menu.separator();
             app.updates_menu(&menu);
             menu.group_icon("Sobre o ARGOS", Icon::About, |items| {
@@ -1241,6 +1312,10 @@ fn options_menu(
             menu.separator();
             app.window_menu(hwnd, &menu);
         }
+    }
+    if matches!(section, MenuSection::Cell | MenuSection::Sensors) {
+        menu.separator();
+        app.history.items(&menu);
     }
     Some(menu)
 }
@@ -1286,6 +1361,8 @@ fn apply_option(
     displays: &[dropdown::Display],
 ) {
     match choice {
+        UNDO | REDO => history::step(hwnd, state, choice),
+        RECOVER_LAYOUT => history::recover_layout(hwnd, state),
         ABOUT_RELEASES | ABOUT_GUIDE | ABOUT_TWITCH => open_about_link(hwnd, state, choice),
         START_WITH_WINDOWS => toggle_autostart(hwnd, state),
         RUN_AS_ADMIN => toggle_elevation_preference(hwnd, state),
@@ -1299,7 +1376,6 @@ fn apply_option(
                 let previous = std::mem::replace(&mut app.board.appearance.theme, theme);
                 previous != theme
             });
-            sync_appearance(hwnd, state);
         }
         FPS_CEILING_EDIT => {
             let (current, theme) = {
@@ -1318,7 +1394,6 @@ fn apply_option(
                 let previous = std::mem::replace(&mut app.board.appearance.opacity, opacity);
                 previous != opacity
             });
-            sync_appearance(hwnd, state);
         }
         GPU_AUTO => choose_gpu(hwnd, state, None),
         choice if (GPU_FIRST..GPU_FIRST + GPU_LIMIT).contains(&choice) => {
@@ -1336,6 +1411,11 @@ fn apply_option(
                 choose_network_interface(hwnd, state, interface);
             }
         }
+        EDIT_GRID => {
+            let enabled = !state.borrow().editing_grid;
+            set_grid_edit(hwnd, state, enabled);
+        }
+        DROPDOWN_ACTIVATION => activation::edit(hwnd, state, displays),
         DROPDOWN_TOGGLE => {
             change_dropdown(state, |settings| settings.enabled = !settings.enabled);
             dropdown_mode::sync(hwnd, state);
@@ -1357,16 +1437,7 @@ fn apply_option(
             dropdown_mode::sync(hwnd, state);
             preview_chosen_display(hwnd, state, displays);
         }
-        choice
-            if (DROPDOWN_WIDTH_FIRST..DROPDOWN_WIDTH_FIRST + DROPDOWN_WIDTHS.len())
-                .contains(&choice) =>
-        {
-            change_dropdown(state, |settings| {
-                settings.width = DROPDOWN_WIDTHS[choice - DROPDOWN_WIDTH_FIRST];
-            });
-            dropdown_mode::sync(hwnd, state);
-            preview_chosen_display(hwnd, state, displays);
-        }
+
         choice
             if (DROPDOWN_MONITOR_FIRST..DROPDOWN_MONITOR_FIRST + DROPDOWN_MONITOR_LIMIT)
                 .contains(&choice) =>
@@ -1389,8 +1460,10 @@ fn apply_option(
             if let Some(targets) = ping_targets::edit(hwnd, &current) {
                 edit_board(hwnd, state, |app| {
                     let changed = app.board.ping_targets != targets;
-                    app.board.ping_targets = targets;
-                    if app.board.ping_targets.is_empty() || app.board.contains(CUSTOM_PING_INDEX) {
+                    app.board.update_targets(targets);
+                    if app.board.ping_targets.is_empty()
+                        || !app.board.active_ping_targets().is_empty()
+                    {
                         return changed;
                     }
                     app.board.toggle(CUSTOM_PING_INDEX, app.first_slot());
@@ -1481,8 +1554,11 @@ fn apply_option(
             }
             invalidate(hwnd);
         }
-        choice if (COLOR_FIRST..MOVE_PANEL_FIRST).contains(&choice) => {
+        choice if (COLOR_FIRST..GROUP_FIRST).contains(&choice) => {
             choose_series_color(hwnd, state, choice - COLOR_FIRST);
+        }
+        choice if (RENAME_FIRST..FRAME_TARGET_FOREGROUND).contains(&choice) => {
+            rename::choose(hwnd, state, choice - RENAME_FIRST);
         }
         choice if choice >= FRAME_TARGET_FOREGROUND => {
             let target = match choice {
@@ -1496,7 +1572,10 @@ fn apply_option(
                 }
             };
             if let Ok(mut app) = state.try_borrow_mut() {
-                app.select_frame_target(target);
+                app.record_edit(|app| {
+                    app.select_frame_target(target);
+                    true
+                });
             }
             invalidate(hwnd);
         }
@@ -1505,7 +1584,10 @@ fn apply_option(
 }
 
 fn choose_gpu(hwnd: HWND, state: &RefCell<Window>, index: Option<usize>) {
-    let mut app = state.borrow_mut();
+    edit_board(hwnd, state, |app| select_gpu(app, index));
+}
+
+fn select_gpu(app: &mut Window, index: Option<usize>) -> bool {
     let mut selections = app.monitor.gpu_selections();
     if let Some(index) = index {
         let Some(gpu) = app
@@ -1514,7 +1596,7 @@ fn choose_gpu(hwnd: HWND, state: &RefCell<Window>, index: Option<usize>) {
             .and_then(|snapshot| snapshot.gpu_devices.get(index))
             .cloned()
         else {
-            return;
+            return false;
         };
         if let Some(index) = selections
             .iter()
@@ -1556,10 +1638,7 @@ fn choose_gpu(hwnd: HWND, state: &RefCell<Window>, index: Option<usize>) {
         })
         .collect();
     app.monitor.set_gpu_selections(selections);
-    app.save_failed = app.board.save().is_err();
-    drop(app);
-    sync_scrollbar(hwnd, state);
-    invalidate(hwnd);
+    true
 }
 
 fn choose_network_interface(hwnd: HWND, state: &RefCell<Window>, interface: Option<u128>) {
@@ -1601,6 +1680,11 @@ fn dropdown_menu(menu: &Menu, app: &Window, displays: &[dropdown::Display]) {
     if settings.enabled && !app.dropdown.active() {
         menu.label("Dropdown suspenso");
     }
+    menu.item_icon(
+        DROPDOWN_ACTIVATION,
+        "Ajustar faixa de ativação…",
+        Icon::Width,
+    );
     menu.group_icon("Monitor", Icon::Monitor, |items| {
         for (index, display) in displays.iter().take(DROPDOWN_MONITOR_LIMIT).enumerate() {
             items.item(
@@ -1619,15 +1703,7 @@ fn dropdown_menu(menu: &Menu, app: &Window, displays: &[dropdown::Display]) {
             );
         }
     });
-    menu.group_icon("Largura da faixa", Icon::Width, |items| {
-        for (index, value) in DROPDOWN_WIDTHS.iter().enumerate() {
-            items.item(
-                DROPDOWN_WIDTH_FIRST + index,
-                &format!("{value}%"),
-                settings.width == *value,
-            );
-        }
-    });
+
     if selected.is_some() {
         menu.item(DROPDOWN_PREVIEW, "Mostrar faixa de ativação", false);
     }
@@ -1658,8 +1734,12 @@ fn preview_chosen_display(hwnd: HWND, state: &RefCell<Window>, displays: &[dropd
 
 fn change_dropdown(state: &RefCell<Window>, change: impl FnOnce(&mut board::DropdownSettings)) {
     let mut app = state.borrow_mut();
-    change(&mut app.board.dropdown);
-    app.dropdown.save_failed = app.board.save_dropdown().is_err();
+    if app.record_edit(|app| {
+        change(&mut app.board.dropdown);
+        true
+    }) {
+        app.dropdown.save_failed = app.board.save_dropdown().is_err();
+    }
 }
 
 fn choose_dropdown_hotkey(hwnd: HWND, state: &RefCell<Window>) {
@@ -1921,11 +2001,21 @@ fn choose_series_color(hwnd: HWND, state: &RefCell<Window>, sensor: usize) {
 }
 
 fn edit_board(hwnd: HWND, state: &RefCell<Window>, edit: impl FnOnce(&mut Window) -> bool) {
+    apply_board_change(hwnd, state, |app| app.record_edit(edit));
+}
+
+fn apply_board_change(
+    hwnd: HWND,
+    state: &RefCell<Window>,
+    change: impl FnOnce(&mut Window) -> bool,
+) {
     let Ok(mut app) = state.try_borrow_mut() else {
         return;
     };
     let old_interval = app.board.refresh_ms;
-    if !edit(&mut app) {
+    let old_appearance = app.board.appearance;
+    let old_dropdown = app.board.dropdown.clone();
+    if !change(&mut app) {
         return;
     }
     app.scroll_row = app.scroll_row.min(app.scroll_limit());
@@ -1935,7 +2025,10 @@ fn edit_board(hwnd: HWND, state: &RefCell<Window>, edit: impl FnOnce(&mut Window
     }
     app.monitor.set_cpu_metrics(app.board.cpu_metrics());
     app.monitor
-        .set_game_latency_enabled(app.board.contains(GAME_LATENCY_INDEX));
+        .set_gpu_history_mask(app.board.gpu_history_mask());
+    app.monitor.set_diagnostics(|id| app.board.contains(id));
+    app.monitor
+        .set_game_latency_enabled(app.board.game_enabled());
     app.monitor
         .set_custom_ping_targets(app.board.active_ping_targets());
     app.monitor
@@ -1943,11 +2036,45 @@ fn edit_board(hwnd: HWND, state: &RefCell<Window>, edit: impl FnOnce(&mut Window
     app.monitor
         .set_storage_selection(app.board.storage_selection());
     app.save_failed = app.board.save().is_err();
+    let appearance_changed = app.board.appearance != old_appearance;
+    let dropdown_changed = app.board.dropdown != old_dropdown;
+    let hotkey = app.board.dropdown.hotkey;
+    let rebind = hotkey != old_dropdown.hotkey && app.dropdown.active();
+    if dropdown_changed {
+        app.dropdown.save_failed = app.board.save_dropdown().is_err();
+    }
     drop(app);
     if interval != old_interval {
         unsafe { SetTimer(hwnd, TIMER, interval, None) };
     }
-    invalidate(hwnd);
+    if dropdown_changed {
+        dropdown_mode::sync(hwnd, state);
+        if rebind && dropdown_active(state) {
+            if let Some(key) = hotkey {
+                dropdown_mode::bind(hwnd, state, key);
+            } else {
+                dropdown_mode::unbind(hwnd, state);
+            }
+        }
+    }
+    if appearance_changed {
+        sync_appearance(hwnd, state);
+    } else {
+        sync_scrollbar(hwnd, state);
+        invalidate(hwnd);
+    }
+}
+
+// This bypasses click-through without mutating the saved opacity or undo history.
+fn set_grid_edit(hwnd: HWND, state: &RefCell<Window>, enabled: bool) -> bool {
+    if state.borrow().editing_grid == enabled {
+        return false;
+    }
+    cancel_drag(hwnd, state);
+    cancel_window_move(state);
+    state.borrow_mut().editing_grid = enabled;
+    sync_appearance(hwnd, state);
+    true
 }
 
 fn sync_appearance(hwnd: HWND, state: &RefCell<Window>) {
@@ -1957,7 +2084,8 @@ fn sync_appearance(hwnd: HWND, state: &RefCell<Window>) {
         state.borrow_mut().input_strip = strip;
     }
     let layered = translucent && state.borrow().input_strip.is_some();
-    if appearance::set_layered(hwnd, layered) && layered {
+    let interactive = state.borrow().editing_grid;
+    if appearance::configure_layered(hwnd, layered, interactive) && layered {
         sync_scrollbar(hwnd, state);
         let screen = unsafe { GetDC(null_mut()) };
         if !screen.is_null() {
@@ -2023,6 +2151,53 @@ impl UpdateNotice {
     }
 }
 
+// Count arrivals at the UI, not points inside an ETW batch. Five historical
+// points delivered together only advance the live curve once.
+#[derive(Default)]
+struct FrameUpdates {
+    started: Option<Instant>,
+    last_point: Option<Instant>,
+    arrivals: std::collections::VecDeque<Instant>,
+}
+
+impl FrameUpdates {
+    const PERIOD: Duration = Duration::from_secs(5);
+
+    fn observe(&mut self, now: Instant, point: Option<Instant>) {
+        if point == self.last_point {
+            return;
+        }
+        if point < self.last_point {
+            self.started = None;
+            self.arrivals.clear();
+        }
+        self.last_point = point;
+        if point.is_some() {
+            self.started.get_or_insert(now);
+            while self
+                .arrivals
+                .front()
+                .is_some_and(|&at| now.duration_since(at) >= Self::PERIOD)
+            {
+                self.arrivals.pop_front();
+            }
+            self.arrivals.push_back(now);
+        }
+    }
+
+    fn hz(&self, now: Instant) -> Option<f64> {
+        if now.duration_since(self.started?) < Self::PERIOD {
+            return None;
+        }
+        let count = self
+            .arrivals
+            .iter()
+            .filter(|&&at| now.duration_since(at) < Self::PERIOD)
+            .count();
+        Some(count as f64 / Self::PERIOD.as_secs_f64())
+    }
+}
+
 struct Window {
     monitor: Monitor,
     updater: Updater,
@@ -2032,12 +2207,16 @@ struct Window {
     gpu_override: Option<GpuIndex>,
     update_notice: Option<UpdateNotice>,
     snapshot: Option<Arc<Snapshot>>,
+    frame_updates: FrameUpdates,
     board: Board,
+    history: history::History,
     dropdown: dropdown_mode::Runtime,
     tray: Option<tray::Tray>,
     save_failed: bool,
     custom_colors: [COLORREF; 16],
     open_menu: Option<Rc<OpenMenu>>,
+    quick_category: usize,
+    quick_position: Option<POINT>,
     network_menu_interfaces: Option<Arc<[Interface]>>,
     unavailable_storage: [MetricSnapshot; STORAGE_SENSOR_COUNT],
     scroll_row: usize,
@@ -2047,6 +2226,7 @@ struct Window {
     input_strip: Option<input_strip::Strip>,
     wheel_remainder: i32,
     move_armed: bool,
+    editing_grid: bool,
     drag: Option<PanelDrag>,
     dpi: u32,
     chart_fonts: chart::ChartFonts,
@@ -2066,12 +2246,16 @@ impl Window {
             gpu_override: None,
             update_notice: None,
             snapshot: None,
+            frame_updates: FrameUpdates::default(),
             board,
+            history: history::History::default(),
             dropdown: dropdown_mode::Runtime::default(),
             tray: None,
             save_failed: false,
             custom_colors: SERIES,
             open_menu: None,
+            quick_category: 0,
+            quick_position: None,
             network_menu_interfaces: None,
             unavailable_storage: std::array::from_fn(|index| {
                 let mut metric = storage_metric_template(index);
@@ -2089,6 +2273,7 @@ impl Window {
             input_strip: None,
             wheel_remainder: 0,
             move_armed: false,
+            editing_grid: false,
             drag: None,
             dpi,
             chart_fonts: chart::ChartFonts::new(dpi),
@@ -2175,6 +2360,22 @@ impl Window {
         }
         for metric in &mut self.unavailable_storage {
             metric.points[0].at = next.at;
+        }
+        if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|prev| prev.frame_target != next.frame_target)
+            {
+                self.frame_updates = FrameUpdates::default();
+            }
+            let at = next
+                .metrics
+                .get(FRAME_SENSOR_START)
+                .and_then(|fps| fps.points.last())
+                .filter(|p| matches!(p.reading, Reading::Value(_)))
+                .map(|p| p.at);
+            self.frame_updates.observe(Instant::now(), at);
         }
         self.snapshot = Some(next);
         true
@@ -2296,6 +2497,12 @@ impl Window {
             {
                 return self.place_panel(panel, target);
             }
+            if let Some(&(mode, _)) = choice
+                .checked_sub(DISPLAY_FIRST)
+                .and_then(|i| Display::MODES.get(i))
+            {
+                return self.board.set_display(panel, mode);
+            }
             if choice == SPLIT_PANEL {
                 return self.board.split(panel);
             }
@@ -2309,13 +2516,18 @@ impl Window {
                 }
                 return changed;
             }
-            if let Some(source) = choice.checked_sub(MERGE_FIRST)
+            let group = (GROUP_FIRST..GROUP_FIRST + MAX_SLOTS).contains(&choice);
+            if let Some(source) = choice.checked_sub(if group { GROUP_FIRST } else { MERGE_FIRST })
                 && let Some(&sensor) = self
                     .board
                     .panels
                     .get(panel)
                     .and_then(|series| series.first())
-                && self.board.merge(source, panel)
+                && if group {
+                    self.board.group(source, panel)
+                } else {
+                    self.board.merge(source, panel)
+                }
             {
                 if let Some(merged) = self
                     .board
@@ -2328,6 +2540,7 @@ impl Window {
                 return true;
             }
         }
+
         if choice == RESET_SENSORS {
             self.board.reset_selection(board::INITIAL_SENSORS);
             self.scroll_row = 0;
@@ -2363,6 +2576,13 @@ impl Window {
 
     fn panel_settings_menu(&self, hwnd: HWND, menu: &Menu, displays: &[dropdown::Display]) {
         menu.group_icon("Grade", Icon::Grid, |items| self.grid_menu(items));
+        if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            menu.item_icon(
+                RECOVER_LAYOUT,
+                "Recuperar grade da versão estável",
+                Icon::Restore,
+            );
+        }
         menu.group_icon("Histórico", Icon::History, |items| self.period_menu(items));
         if self.page_count() > 1 {
             menu.group_icon("Página", Icon::Page, |items| {
@@ -2496,7 +2716,7 @@ impl Window {
         menu.group_icon("Opacidade", Icon::Opacity, |items| {
             items.slider(OPACITY_SLIDER, appearance.opacity)
         });
-        if appearance.translucent() && !appearance::is_click_through(hwnd) {
+        if appearance.translucent() && !appearance::is_layered(hwnd) {
             menu.label("Transparência indisponível nesta janela");
         }
         if let Some(snapshot) = &self.snapshot
@@ -2586,10 +2806,18 @@ impl Window {
         menu.separator();
         self.sensor_items(menu, [NETWORK_DOWNLOAD_INDEX, NETWORK_UPLOAD_INDEX]);
         menu.separator();
-        self.sensor_items(menu, [GAME_LATENCY_INDEX]);
+        self.sensor_items(menu, [GAME_LATENCY_INDEX, GAME_JITTER, GAME_LOSS]);
+        if self.board.contains(GAME_LOSS) {
+            menu.label("Perda apenas em sondagens ICMP");
+        }
         menu.group_icon("Ping personalizado", Icon::Ping, |items| {
-            let checked = self.board.contains(CUSTOM_PING_INDEX);
-            items.item(SENSOR_FIRST + CUSTOM_PING_INDEX, "Mostrar gráfico", checked);
+            let checked = !self.board.active_ping_targets().is_empty();
+            items.item(
+                SENSOR_FIRST + CUSTOM_PING_INDEX,
+                "Ping",
+                self.board.contains(CUSTOM_PING_INDEX),
+            );
+            self.sensor_items(items, [CUSTOM_JITTER, CUSTOM_LOSS]);
             items.item(EDIT_PING_TARGETS, "Editar endereços…", false);
             if self.board.ping_targets.is_empty() {
                 items.label("Adicione endereços para começar");
@@ -2648,11 +2876,17 @@ impl Window {
         menu.group_icon("CPU", Icon::Cpu, |items| {
             self.sensor_items(
                 items,
-                [CPU_USAGE_INDEX, CPU_TEMPERATURE_INDEX, CPU_POWER_INDEX],
+                [
+                    CPU_USAGE_INDEX,
+                    BUSIEST_INDEX,
+                    CPU_TEMPERATURE_INDEX,
+                    CPU_POWER_INDEX,
+                    THERMAL_INDEX,
+                ],
             )
         });
         menu.group_icon("Memória", Icon::Memory, |items| {
-            self.sensor_items(items, RAM_USED_INDEX..FRAME_SENSOR_START)
+            self.sensor_items(items, RAM_USED_INDEX..BUSIEST_INDEX)
         });
         menu.group_icon("GPU", Icon::Gpu, |items| self.gpu_sensors_menu(items));
         menu.group_icon("FPS", Icon::Fps, |items| self.frame_menu(items, processes));
@@ -2662,7 +2896,9 @@ impl Window {
         menu.group_icon("Armazenamento", Icon::Storage, |items| {
             self.storage_menu(items)
         });
+        self.sensor_items(menu, [WHEA_INDEX]);
         menu.separator();
+
         menu.item(RESET_SENSORS, "Restaurar seleção inicial", false);
     }
 
@@ -2681,6 +2917,19 @@ impl Window {
                 CPU_TEMPERATURE_INDEX => snapshot.cpu_temperature_status.as_deref(),
                 CPU_POWER_INDEX => snapshot.cpu_power_status.as_deref(),
                 GAME_LATENCY_INDEX if checked => snapshot.game_latency_status.as_deref(),
+                WHEA_INDEX
+                    if checked
+                        && metric
+                            .points
+                            .last()
+                            .is_some_and(|p| matches!(p.reading, Reading::Unavailable)) =>
+                {
+                    Some("Sem acesso ao log Sistema ou ao provedor WHEA")
+                }
+                LOW_INDEX if checked => Some("Janela de 10 s · mínimo de 100 intervalos"),
+                crate::watch::GPU_BUSY_INDEX if checked => {
+                    Some("Tempo ocupado entre apresentações · DxgKrnl")
+                }
                 _ => None,
             };
             if let Some(reason) = status {
@@ -2811,6 +3060,9 @@ impl Window {
     }
 
     fn series_title(&self, snapshot: &Snapshot, index: usize) -> Option<String> {
+        if let Some(name) = self.board.alias(index) {
+            return Some(name.to_owned());
+        }
         let (metric, label) = self.chart_metric(snapshot, index, &snapshot.gpu_selections)?;
         Some(label.map_or_else(
             || metric.name.to_owned(),
@@ -2865,6 +3117,16 @@ impl Window {
             }
         });
         menu.label(status);
+        if target != FrameTarget::Off
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.frame_target == target)
+            && let Some(rate) = self.frame_updates.hz(Instant::now())
+        {
+            let rate = format!("{rate:.1}").replace('.', ",");
+            menu.label(&format!("Avanço da curva · {rate} Hz (últimos 5 s)"));
+        }
         menu.separator();
         self.sensor_items(menu, FRAME_SENSORS);
         menu.item_icon(
@@ -2875,7 +3137,40 @@ impl Window {
     }
 
     fn panel_menu(&self, menu: &Menu, snapshot: &Snapshot, panel: usize, contextual_colors: bool) {
-        menu.group_icon("Mover gráfico para", Icon::Move, |positions| {
+        if let Some(series) = self.board.panels.get(panel) {
+            menu.group_icon("Renomear sensor", Icon::Layers, |items| {
+                for &id in series {
+                    if let Some(name) = self.series_title(snapshot, id) {
+                        items.item(RENAME_FIRST + id, &name.replace('&', "&&"), false);
+                    }
+                }
+            });
+        }
+        for (i, &(mode, label)) in Display::MODES.iter().enumerate() {
+            if self.board.supports(panel, mode) {
+                menu.item(DISPLAY_FIRST + i, label, self.board.display(panel) == mode);
+            }
+        }
+        menu.separator();
+        let groups = self
+            .board
+            .panels
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.board.can_group(*index, panel))
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            menu.group_icon("Agrupar em lista", Icon::Layers, |items| {
+                for (index, target) in groups {
+                    items.item(
+                        GROUP_FIRST + index,
+                        &self.panel_label(snapshot, target),
+                        false,
+                    );
+                }
+            });
+        }
+        menu.group_icon("Mover para", Icon::Move, |positions| {
             if self.page_count() == 1 {
                 self.position_menu(positions, snapshot, panel, 0);
             } else {
@@ -2894,7 +3189,7 @@ impl Window {
             .filter(|(index, _)| self.board.can_merge(*index, panel))
             .collect();
         if !targets.is_empty() {
-            menu.group_icon("Mesclar com", Icon::Layers, |items| {
+            menu.group_icon("Mesclar curvas com", Icon::Layers, |items| {
                 for (index, target) in targets {
                     items.item(
                         MERGE_FIRST + index,
@@ -2906,10 +3201,10 @@ impl Window {
         }
         let series = &self.board.panels[panel];
         if series.len() > 1 {
-            menu.item_icon(SPLIT_PANEL, "Separar gráficos", Icon::Split);
+            menu.item_icon(SPLIT_PANEL, "Separar sensores", Icon::Split);
         }
         if contextual_colors {
-            menu.group_icon("Cor da curva", Icon::Color, |items| {
+            menu.group_icon("Cor do sensor", Icon::Color, |items| {
                 self.curve_color_items(items, snapshot, series);
             });
         }
@@ -2923,7 +3218,7 @@ impl Window {
 
     fn curve_color_items(&self, menu: &Menu, snapshot: &Snapshot, series: &[usize]) {
         for (position, &index) in series.iter().enumerate() {
-            if index < MOVE_PANEL_FIRST - COLOR_FIRST
+            if index < GROUP_FIRST - COLOR_FIRST
                 && let Some(name) = self.series_title(snapshot, index)
             {
                 menu.item_swatch(
@@ -2970,8 +3265,55 @@ impl Window {
             .unwrap_or(SERIES[index % SERIES.len()])
     }
 
+    fn edit_grid_label(&self) -> &'static str {
+        if self.editing_grid {
+            "Concluir edição"
+        } else {
+            "Editar grade"
+        }
+    }
+
+    fn done_button(&self, bounds: RECT) -> RECT {
+        let pad = scale(6, self.dpi);
+        area(
+            (bounds.right - scale(110, self.dpi)).max(bounds.left),
+            bounds.top + pad,
+            bounds.right - pad,
+            (bounds.top + scale(26, self.dpi)).min(bounds.bottom),
+        )
+    }
+
+    fn draw_edit_header(&self, dc: HDC, bounds: RECT) {
+        let c = self.board.appearance.theme.menu_colors();
+        let button = self.done_button(bounds);
+        let bar = area(
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            self.content_bounds(bounds).top,
+        );
+        unsafe {
+            let brush = GetStockObject(DC_BRUSH);
+            let previous = SetDCBrushColor(dc, c.background);
+            FillRect(dc, &bar, brush);
+            SetDCBrushColor(dc, c.accent);
+            FillRect(dc, &button, brush);
+            SetDCBrushColor(dc, previous);
+        }
+        draw_text(
+            dc,
+            "Arraste as células para reorganizar a grade",
+            area(bar.left, bar.top, button.left, bar.bottom),
+            c.text,
+            None,
+        );
+        draw_text(dc, "Concluir", button, c.background, None);
+    }
+
     fn content_bounds(&self, mut bounds: RECT) -> RECT {
-        if self.board.appearance.translucent() && self.input_strip.is_some() {
+        if self.editing_grid {
+            bounds.top = (bounds.top + scale(30, self.dpi)).min(bounds.bottom);
+        } else if self.board.appearance.translucent() && self.input_strip.is_some() {
             bounds.top = (bounds.top + input_strip::HEIGHT).min(bounds.bottom);
         }
         bounds
@@ -3034,7 +3376,9 @@ impl Window {
         };
         let mut palette = self.board.appearance.layered_palette();
         let notice_colors = self.board.appearance.theme.menu_colors();
-        let alpha = ((u16::from(self.board.appearance.opacity) * 255 + 50) / 100) as u8;
+        // Windows ignores hit tests on fully transparent pixels, even without WS_EX_TRANSPARENT.
+        let alpha = (((u16::from(self.board.appearance.opacity) * 255 + 50) / 100) as u8)
+            .max(u8::from(self.editing_grid));
         let foreground = |color| {
             [palette.border, palette.text, palette.muted, palette.grid].contains(&color)
                 || palette.text_outline == Some(color)
@@ -3042,6 +3386,7 @@ impl Window {
                     notice_colors.background,
                     notice_colors.border,
                     notice_colors.text,
+                    notice_colors.accent,
                 ]
                 .contains(&color)
                 || SERIES.contains(&color)
@@ -3144,19 +3489,21 @@ impl Window {
                     continue;
                 }
                 series.clear();
-                if panel.as_slice() == [CUSTOM_PING_INDEX]
-                    && !snapshot.custom_ping_metrics.is_empty()
-                {
-                    series.extend(snapshot.custom_ping_metrics.iter().enumerate().map(
-                        |(position, metric)| {
-                            let color = self
-                                .board
-                                .color(CUSTOM_PING_INDEX)
-                                .filter(|_| position == 0)
-                                .unwrap_or(SERIES[position]);
-                            (metric, color, None)
-                        },
-                    ));
+                let custom = match panel.as_slice() {
+                    [CUSTOM_PING_INDEX] => Some(&snapshot.custom_ping_metrics),
+                    [CUSTOM_JITTER] => Some(&snapshot.custom_quality[0]),
+                    [CUSTOM_LOSS] => Some(&snapshot.custom_quality[1]),
+                    _ => None,
+                };
+                if let Some(metrics) = custom.filter(|metrics| !metrics.is_empty()) {
+                    series.extend(metrics.iter().enumerate().map(|(position, metric)| {
+                        let color = self
+                            .board
+                            .color(panel[0])
+                            .filter(|_| position == 0)
+                            .unwrap_or(SERIES[position]);
+                        (metric, color, None, self.board.alias(panel[0]))
+                    }));
                 } else {
                     series.extend(panel.iter().enumerate().filter_map(|(position, &sensor)| {
                         if (!frames_current && FRAME_SENSORS.contains(&sensor))
@@ -3170,6 +3517,7 @@ impl Window {
                             metric,
                             self.series_color(sensor, position, panel.len()),
                             device,
+                            self.board.alias(sensor),
                         ))
                     }));
                 }
@@ -3181,14 +3529,15 @@ impl Window {
                     at,
                     period,
                     chart::PaintStyle {
+                        display: self.board.display(self.first_slot() + slot),
                         fonts: &self.chart_fonts,
                         palette,
                         notice: (!self.elevated
-                            && series.iter().any(|(metric, _, _)| metric.requires_admin))
+                            && series.iter().any(|(metric, _, _, _)| metric.requires_admin))
                         .then_some(CHART_ADMIN_NOTICE),
-                        axis_ceiling: panel
-                            .contains(&FRAME_SENSOR_START)
-                            .then(|| f64::from(self.board.fps_ceiling.get())),
+                        axis_ceiling: (panel.contains(&FRAME_SENSOR_START)
+                            || panel.contains(&LOW_INDEX))
+                        .then(|| f64::from(self.board.fps_ceiling.get())),
                     },
                 );
             }
@@ -3230,7 +3579,9 @@ impl Window {
                 );
             }
         }
-        if self.board.appearance.translucent() && self.input_strip.is_some() {
+        if self.editing_grid {
+            self.draw_edit_header(dc, bounds);
+        } else if self.board.appearance.translucent() && self.input_strip.is_some() {
             let middle = bounds.left + width(bounds) / 2;
             let y = bounds.top + input_strip::HEIGHT / 2;
             let grip = area(
@@ -3706,6 +4057,28 @@ static TEST_DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use super::*;
     use windows_sys::w;
+
+    #[test]
+    fn frame_rate_indicator_counts_distinct_arrivals_instead_of_redraws_or_backfilled_points() {
+        let start = Instant::now();
+        for batch in [1, 5] {
+            let mut updates = FrameUpdates::default();
+            let mut last = start;
+            for n in 0..=25 {
+                let now = start + Duration::from_millis(n * 200);
+                if n % batch == 0 {
+                    last = now;
+                }
+                updates.observe(now, Some(last));
+                updates.observe(now, Some(last));
+            }
+            let end = start + Duration::from_secs(5);
+            assert_eq!(updates.hz(end), Some(5.0 / batch as f64));
+            assert_eq!(updates.hz(end + Duration::from_secs(6)), Some(0.0));
+            updates.observe(end, None);
+            assert_eq!(updates.hz(end), None);
+        }
+    }
 
     #[test]
     fn explicit_grid_keeps_its_capacity_at_different_sizes() {

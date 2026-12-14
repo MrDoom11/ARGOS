@@ -17,6 +17,7 @@ pub(crate) struct Observation {
     pub(crate) resolved_ip: Option<IpAddr>,
     pub(crate) timestamp: Instant,
     pub(crate) rtt: Rtt,
+    pub(crate) quality: [Option<f64>; 2],
     pub(crate) detail: String,
 }
 
@@ -76,6 +77,7 @@ impl Monitor {
                 resolved_ip: None,
                 timestamp: Instant::now(),
                 rtt: Rtt::Pending,
+                quality: [None; 2],
                 detail: "Aguardando medição".to_owned(),
             });
             self.slots[index].feed.changed.notify_one();
@@ -153,6 +155,8 @@ impl State {
 fn collect(feed: &Feed) {
     let mut probe = None;
     let mut generation = 0;
+    let mut source = None;
+    let mut quality = super::Quality::default();
     let mut state = feed.state.lock().expect("destino do Ping");
     loop {
         if state.address.is_none() {
@@ -174,7 +178,7 @@ fn collect(feed: &Feed) {
         drop(state);
 
         let mut sampled_at = started;
-        let observation = probe
+        let mut observation = probe
             .as_mut()
             .expect("destino configurado")
             .sample(started, || {
@@ -187,6 +191,14 @@ fn collect(feed: &Feed) {
         state = feed.state.lock().expect("destino do Ping");
         if !state.is_current(generation) {
             continue;
+        }
+        if let Some(value) = &mut observation {
+            let current = Some((generation, value.resolved_ip));
+            if current != source {
+                source = current;
+                quality = super::Quality::default();
+            }
+            value.quality = quality.record(value.rtt, true);
         }
         state.latest = observation;
         feed.consumer.unpark();
@@ -260,15 +272,17 @@ impl Destination {
                 self.failures = 0;
                 (Rtt::Milliseconds(value), "ICMP".to_owned())
             }
-            Ok(None) => (Rtt::Pending, "Aguardando resposta ICMP".to_owned()),
-            Err(error) => {
+            result => {
                 if self.addresses.len() > 1 {
                     self.failures += 1;
                     if self.failures >= FAILOVER_AFTER {
                         self.select_address((self.active + 1) % self.addresses.len());
                     }
                 }
-                (Rtt::Unavailable, format!("ICMP · {error}"))
+                match result {
+                    Err(error) => (Rtt::Unavailable, format!("ICMP · {error}")),
+                    _ => (Rtt::Timeout, "ICMP · sem resposta".to_owned()),
+                }
             }
         };
         Some(self.observation(Some(address), rtt, detail))
@@ -311,6 +325,7 @@ impl Destination {
             resolved_ip: address.map(|address| address.ip().to_canonical()),
             timestamp: Instant::now(),
             rtt,
+            quality: [None; 2],
             detail,
         }
     }

@@ -42,6 +42,8 @@ mod telemetry;
 mod update;
 #[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+mod whea;
 
 #[cfg(windows)]
 fn main() -> ExitCode {

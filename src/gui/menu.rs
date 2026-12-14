@@ -38,12 +38,26 @@ const TEXT_BLOCK_SEPARATOR: &str = " · ";
 #[repr(u16)]
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
-    Sampling = 0xe917,
+    Rename = 0xe70f,
+    Find = 0xe721,
+    Settings = 0xe713,
+    Sampling = 0xe9d2,
     History = 0xe81c,
-    Cpu = 0xeea1,
-    Memory = 0xeea0,
+    Cpu = 0xe950,
+    Memory = 0xe7c7,
+    Keyboard = 0xe765,
+    Delete = 0xe74d,
+    List = 0xe8fd,
+    Help = 0xe9ce,
+    Guide = 0xe82d,
+    Video = 0xe714,
+    Stop = 0xe711,
+    Download = 0xe896,
+    Height = 0xe8cb,
+    Align = 0xe8e4,
+    Check = 0xe8fb,
     Gpu = 0xe770,
-    Sensors = 0xe9d2,
+    Sensors = 0xe9e9,
     Fps = 0xe916,
     Application = 0xe8f9,
     Network = 0xe774,
@@ -65,6 +79,7 @@ pub(super) enum Icon {
     Split = 0xe89a,
     Color = 0xe790,
     Undo = 0xe7a7,
+    Redo = 0xe7a6,
     Pin = 0xe718,
     Pinned = 0xe842,
     Power = 0xe7e8,
@@ -94,6 +109,15 @@ impl Menu {
 
     pub(super) fn item_icon(&self, id: usize, label: &str, icon: Icon) {
         self.item_icon_checked(id, label, icon, false);
+    }
+
+    pub(super) fn command(&self, id: usize, label: &str, icon: Icon, enabled: bool) {
+        self.append(
+            MF_STRING | if enabled { 0 } else { MF_GRAYED },
+            id,
+            label,
+            icon as usize,
+        );
     }
 
     pub(super) fn item_icon_checked(&self, id: usize, label: &str, icon: Icon, checked: bool) {
@@ -195,6 +219,7 @@ impl Menu {
                 keep_open,
                 selected: None,
                 pressed: None,
+                shortcut: None,
                 slider_drag: None,
                 owner_buttons: 0,
                 dismiss_pending: false,
@@ -228,8 +253,9 @@ impl Menu {
         }
         // O Windows mantém os ponteiros dos rótulos e o pincel até destruirmos o menu.
         drop(self);
-        TRACKING.with_borrow_mut(|slot| *slot = None);
-        choice
+        TRACKING
+            .with_borrow_mut(|slot| slot.take().and_then(|t| t.shortcut))
+            .unwrap_or(choice)
     }
 }
 
@@ -246,6 +272,7 @@ struct Tracking {
     keep_open: fn(usize) -> bool,
     selected: Option<usize>,
     pressed: Option<(u32, usize)>,
+    shortcut: Option<usize>,
     slider_drag: Option<SliderDrag>,
     owner_buttons: u8,
     dismiss_pending: bool,
@@ -263,6 +290,7 @@ struct SliderDrag {
 
 enum MenuInput {
     Consume,
+    Finish,
     Apply(usize),
     Redraw(HWND),
 }
@@ -598,6 +626,9 @@ unsafe extern "system" fn filter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     {
         match input {
             MenuInput::Consume => {}
+            MenuInput::Finish => unsafe {
+                EndMenu();
+            },
             MenuInput::Apply(choice) => unsafe {
                 SendMessageW(owner, APPLY, choice, 0);
             },
@@ -701,6 +732,31 @@ impl Tracking {
     }
 
     fn input(&mut self, msg: &MSG) -> Option<MenuInput> {
+        // TrackPopupMenu runs its own message loop. Apply after it returns so
+        // we never change the layout under an active submenu or slider.
+        if msg.message == WM_KEYDOWN
+            && let Some(choice) = super::history::shortcut(msg.wParam as u16)
+            && unsafe { GetForegroundWindow() } == self.owner
+        {
+            let flags = unsafe { GetMenuState(self.root, choice as u32, MF_BYCOMMAND) };
+            if flags == u32::MAX {
+                if [super::PERIOD_FIRST, super::COLUMNS_FIRST]
+                    .iter()
+                    .all(|&id| unsafe {
+                        GetMenuState(self.root, id as u32, MF_BYCOMMAND) == u32::MAX
+                    })
+                {
+                    return None;
+                }
+            } else if flags & (MF_GRAYED | MF_DISABLED) != 0 {
+                return Some(MenuInput::Consume);
+            }
+            if msg.lParam & (1 << 30) != 0 || self.slider_drag.is_some() || self.pressed.is_some() {
+                return Some(MenuInput::Consume);
+            }
+            self.shortcut = Some(choice);
+            return Some(MenuInput::Finish);
+        }
         if let Some(input) = self.slider_input(msg) {
             return Some(input);
         }
@@ -848,7 +904,7 @@ impl Tracking {
     }
 }
 
-fn item_info(menu: HMENU, item: u32, by_position: bool) -> Option<MENUITEMINFOW> {
+pub(super) fn item_info(menu: HMENU, item: u32, by_position: bool) -> Option<MENUITEMINFOW> {
     let mut info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
         fMask: MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU | MIIM_DATA,
@@ -938,7 +994,7 @@ fn sync_row(data: usize, label: &[u16], original_data: usize) -> Option<bool> {
     })
 }
 
-fn item_label(menu: HMENU, item: u32, flags: MENU_ITEM_FLAGS) -> Option<Vec<u16>> {
+pub(super) fn item_label(menu: HMENU, item: u32, flags: MENU_ITEM_FLAGS) -> Option<Vec<u16>> {
     let length = unsafe { GetMenuStringW(menu, item, null_mut(), 0, flags) };
     if length <= 0 {
         return None;
@@ -1042,6 +1098,7 @@ mod tests {
             keep_open: |_| false,
             selected: Some(id),
             pressed: None,
+            shortcut: None,
             slider_drag: Some(SliderDrag {
                 row: 0,
                 popup: null_mut(),
@@ -1138,6 +1195,7 @@ mod tests {
             keep_open: |_| false,
             selected: None,
             pressed: None,
+            shortcut: None,
             slider_drag: None,
             owner_buttons: 0,
             dismiss_pending: false,

@@ -11,8 +11,7 @@ use super::*;
 pub(super) const TIMER: usize = 2;
 pub(super) const RECONFIGURE: u32 = WM_APP + 3;
 const HOTKEY: i32 = 1;
-const POLL_MS: u32 = 50;
-const OPEN_AFTER: Duration = Duration::from_millis(150);
+const POLL_MS: u32 = board::DropdownSettings::DWELL_STEP_MS as u32;
 const HIDE_AFTER: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
@@ -72,18 +71,30 @@ enum Action {
 }
 
 impl Gesture {
-    fn tick(&mut self, now: Instant, edge: bool, panel: bool, busy: bool) -> Action {
+    fn tick(
+        &mut self,
+        now: Instant,
+        edge: bool,
+        panel: bool,
+        busy: bool,
+        dwell: Duration,
+    ) -> Action {
         match self.exposure {
             Exposure::Hidden if self.wait_for_exit => {
                 self.wait_for_exit = edge;
                 Action::None
+            }
+            Exposure::Hidden if edge && !busy && dwell.is_zero() => {
+                self.exposure = Exposure::Hover;
+                self.since = None;
+                Action::Show
             }
             Exposure::Hidden if edge && !busy => match self.since {
                 None => {
                     self.since = Some(now);
                     Action::Prefetch
                 }
-                Some(since) if now.duration_since(since) >= OPEN_AFTER => {
+                Some(since) if now.duration_since(since) >= dwell => {
                     self.exposure = Exposure::Hover;
                     self.since = None;
                     Action::Show
@@ -152,6 +163,8 @@ fn enter(hwnd: HWND, state: &RefCell<Window>, display: Display) {
     if unsafe { SetTimer(hwnd, TIMER, POLL_MS, None) } == 0 {
         return;
     }
+    // Entering dropdown mode hides the panel until the next edge gesture.
+    set_grid_edit(hwnd, state, false);
     let rect = placement.rcNormalPosition;
     let normal_bounds = [rect.left, rect.top, rect.right, rect.bottom];
     let normal_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
@@ -330,11 +343,13 @@ pub(super) fn tick(hwnd: HWND, state: &RefCell<Window>) {
         if redraw || app.dropdown.fresh_until.is_some_and(|until| now >= until) {
             app.dropdown.fresh_until = None;
         }
-        let busy = app.open_menu.is_some()
+        let busy = app.editing_grid
+            || app.open_menu.is_some()
             || app.drag.is_some()
             || unsafe { !GetCapture().is_null() || IsWindowEnabled(hwnd) == 0 };
         let settings = &app.board.dropdown;
         let (alignment, width) = (settings.alignment, settings.width);
+        let dwell = Duration::from_millis(u64::from(settings.dwell_ms));
         let action = match app.dropdown.active.as_mut() {
             Some(active) => {
                 let mut cursor = POINT::default();
@@ -349,7 +364,7 @@ pub(super) fn tick(hwnd: HWND, state: &RefCell<Window>) {
                         && contains(panel, cursor);
                     active
                         .gesture
-                        .tick(now, contains(trigger, cursor), on_panel, busy)
+                        .tick(now, contains(trigger, cursor), on_panel, busy, dwell)
                 }
             }
             None => Action::None,
@@ -395,7 +410,10 @@ pub(super) fn reveal(hwnd: HWND, state: &RefCell<Window>, toggle: bool) {
     };
     match action {
         Action::Show => show(hwnd, state),
-        Action::Hide => hide(hwnd, state),
+        Action::Hide => {
+            set_grid_edit(hwnd, state, false);
+            hide(hwnd, state)
+        }
         _ => {}
     }
 }
@@ -461,40 +479,74 @@ pub(super) fn hotkey_message(hwnd: HWND, state: &RefCell<Window>, wp: WPARAM, lp
 
 #[cfg(test)]
 #[path = "dropdown_mode_test.rs"]
-mod native_tests;
+pub(super) mod native_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn zero_and_one_second_dwell_respect_the_trigger_and_busy_state() {
+        let now = Instant::now();
+        let mut g = Gesture::default();
+        assert_eq!(g.tick(now, true, false, true, Duration::ZERO), Action::None);
+        assert_eq!(
+            g.tick(now, true, false, false, Duration::ZERO),
+            Action::Show
+        );
+        g.hide(false);
+        let limit = Duration::from_secs(1);
+        assert_eq!(g.tick(now, true, false, false, limit), Action::Prefetch);
+        assert_eq!(
+            g.tick(now + Duration::from_millis(999), true, false, false, limit),
+            Action::None
+        );
+        assert_eq!(g.tick(now + limit, true, false, false, limit), Action::Show);
+        assert_eq!(
+            g.tick(now + limit * 2, false, false, true, limit),
+            Action::None
+        );
+    }
+
+    const OPEN_AFTER: Duration =
+        Duration::from_millis(board::DropdownSettings::DEFAULT_DWELL_MS as u64);
+    #[test]
     fn edge_requires_a_dwell_and_recollects_after_a_pause() {
         let now = Instant::now();
         let mut gesture = Gesture::default();
-        assert_eq!(gesture.tick(now, true, false, false), Action::Prefetch);
         assert_eq!(
-            gesture.tick(now + OPEN_AFTER / 2, false, false, false),
+            gesture.tick(now, true, false, false, OPEN_AFTER),
+            Action::Prefetch
+        );
+        assert_eq!(
+            gesture.tick(now + OPEN_AFTER / 2, false, false, false, OPEN_AFTER),
             Action::None
         );
         let reentered = now + OPEN_AFTER;
         assert_eq!(
-            gesture.tick(reentered, true, false, false),
+            gesture.tick(reentered, true, false, false, OPEN_AFTER),
             Action::Prefetch
         );
         assert_eq!(
-            gesture.tick(reentered + OPEN_AFTER, true, false, false),
+            gesture.tick(reentered + OPEN_AFTER, true, false, false, OPEN_AFTER),
             Action::Show
         );
         let left = reentered + OPEN_AFTER * 2;
-        assert_eq!(gesture.tick(left, false, false, false), Action::None);
         assert_eq!(
-            gesture.tick(left + HIDE_AFTER, false, false, true),
+            gesture.tick(left, false, false, false, OPEN_AFTER),
+            Action::None
+        );
+        assert_eq!(
+            gesture.tick(left + HIDE_AFTER, false, false, true, OPEN_AFTER),
             Action::None
         );
         let closed_menu = left + HIDE_AFTER * 2;
-        assert_eq!(gesture.tick(closed_menu, false, false, false), Action::None);
         assert_eq!(
-            gesture.tick(closed_menu + HIDE_AFTER, false, false, false),
+            gesture.tick(closed_menu, false, false, false, OPEN_AFTER),
+            Action::None
+        );
+        assert_eq!(
+            gesture.tick(closed_menu + HIDE_AFTER, false, false, false, OPEN_AFTER),
             Action::Hide
         );
     }
@@ -505,21 +557,24 @@ mod tests {
         let mut gesture = Gesture::default();
         gesture.hold();
         assert_eq!(
-            gesture.tick(now + HIDE_AFTER * 2, false, false, false),
+            gesture.tick(now + HIDE_AFTER * 2, false, false, false, OPEN_AFTER),
             Action::None
         );
         gesture.hide(true);
-        assert_eq!(gesture.tick(now, true, false, false), Action::None);
         assert_eq!(
-            gesture.tick(now + OPEN_AFTER, true, false, false),
+            gesture.tick(now, true, false, false, OPEN_AFTER),
             Action::None
         );
         assert_eq!(
-            gesture.tick(now + OPEN_AFTER * 2, false, false, false),
+            gesture.tick(now + OPEN_AFTER, true, false, false, OPEN_AFTER),
             Action::None
         );
         assert_eq!(
-            gesture.tick(now + OPEN_AFTER * 3, true, false, false),
+            gesture.tick(now + OPEN_AFTER * 2, false, false, false, OPEN_AFTER),
+            Action::None
+        );
+        assert_eq!(
+            gesture.tick(now + OPEN_AFTER * 3, true, false, false, OPEN_AFTER),
             Action::Prefetch
         );
     }

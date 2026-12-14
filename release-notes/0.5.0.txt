@@ -1,0 +1,9 @@
+• Menu rápido — clique com o botão direito e use Ctrl+K para buscar sensores e ajustes. Em Sensores (F2) → Ativos, os sensores aparecem agrupados por célula. Clique no lápis para mudar um nome.
+
+• Grade — use F4 para escolher até 10 × 10 células. Com Editar grade, você pode arrastar os mostradores mesmo com o painel transparente. Ctrl+Z desfaz e Ctrl+Y refaz as alterações da sessão.
+
+• Mostradores — clique em uma célula para escolher gráfico, valor, barra ou lista. Gráficos com três ou mais curvas aproveitam a largura disponível para mostrar mais nomes.
+
+• Janela — ajuste a largura da faixa e o tempo de abertura do dropdown, de imediato a 1 segundo.
+
+• FPS — os gráficos solicitam eventos no ritmo da coleta. Confira o avanço da curva em F2 → FPS. Há novas leituras de 1% Low, tempo de GPU, CPU, WHEA, PCIe, latência de disco, jitter e perda de respostas ICMP.

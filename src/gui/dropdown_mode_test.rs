@@ -167,6 +167,22 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
     change_opacity(0);
     assert_translucent_input();
 
+    apply_option(hwnd, &state, EDIT_GRID, None, &[], &[]);
+    assert!(state.borrow().editing_grid);
+    assert_eq!(state.borrow().board.appearance.opacity, 0);
+    assert!(!appearance::is_click_through(hwnd));
+    assert!(!strip_visible());
+    assert_eq!(hit_at_height(scale(45, dpi)), hwnd);
+    let done = state.borrow().done_button(client(hwnd));
+    let point = packed_point(POINT {
+        x: done.left + 10,
+        y: done.top + 6,
+    });
+    send(WM_LBUTTONDOWN, 1, point);
+    send(WM_LBUTTONUP, 0, point);
+    assert!(!state.borrow().editing_grid);
+    assert_translucent_input();
+
     let foreground_before_notice = unsafe { GetForegroundWindow() };
     state
         .borrow_mut()
@@ -268,6 +284,12 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
     assert_translucent_input();
 
     change_opacity(50);
+    assert_translucent_input();
+    apply_option(hwnd, &state, EDIT_GRID, None, &[], &[]);
+    assert_eq!(hit_at_height(scale(55, dpi)), hwnd);
+    assert!(keyboard(hwnd, &state, VK_ESCAPE, false));
+    assert!(!state.borrow().editing_grid);
+    assert_eq!(state.borrow().board.appearance.opacity, 50);
     assert_translucent_input();
     if !appearance::high_contrast() {
         assert_scrollbar_background(&state.borrow(), Theme::Light);
@@ -395,8 +417,16 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
     assert_submenu_icons(root.0);
     let sensors = submenu(root.0, "Sensores");
     let panel = submenu(root.0, "Painel");
-    let chart = submenu(root.0, "Gráfico");
-    let move_chart = submenu(chart, "Mover gráfico para");
+    let chart = submenu(root.0, "Mostrador");
+    let move_chart = submenu(chart, "Mover para");
+    let cell = options_menu(null_mut(), &app, MenuSection::Cell, &[], &[], Some(0)).unwrap();
+    assert!(has_direct_command(cell.0, DISPLAY_FIRST + 1));
+    assert!(has_direct_command(cell.0, DISPLAY_FIRST + 2));
+    assert!(has_direct_command(
+        submenu(cell.0, "Agrupar em lista"),
+        GROUP_FIRST + 1
+    ));
+    assert!(find_submenu(cell.0, "Mesclar curvas com").is_none());
     assert!(app_menu_commands(move_chart).contains(&(MOVE_PANEL_FIRST + 1)));
     assert!(app_menu_commands(submenu(root.0, "Sobre o ARGOS")).contains(&ABOUT_GUIDE));
     assert!(find_submenu(root.0, "ARGOS").is_none());
@@ -419,7 +449,7 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
 
     let without_chart =
         options_menu(null_mut(), &app, MenuSection::All, &processes, &[], None).unwrap();
-    assert!(find_submenu(without_chart.0, "Gráfico").is_none());
+    assert!(find_submenu(without_chart.0, "Mostrador").is_none());
     let f2 = options_menu(
         null_mut(),
         &app,
@@ -453,6 +483,10 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
         SENSOR_FIRST + NETWORK_DOWNLOAD_INDEX,
         SENSOR_FIRST + NETWORK_UPLOAD_INDEX,
         SENSOR_FIRST + GAME_LATENCY_INDEX,
+        SENSOR_FIRST + GAME_JITTER,
+        SENSOR_FIRST + GAME_LOSS,
+        SENSOR_FIRST + CUSTOM_JITTER,
+        SENSOR_FIRST + CUSTOM_LOSS,
         SENSOR_FIRST + CUSTOM_PING_INDEX,
         EDIT_PING_TARGETS,
     ] {
@@ -671,11 +705,11 @@ fn storage_menu_shows_independent_checks_and_drive_names() {
     assert_ne!(state(data_write) & MF_CHECKED, 0);
 }
 
-fn test_snapshot() -> Snapshot {
+pub(in crate::gui) fn test_snapshot() -> Snapshot {
     Snapshot {
         at: Instant::now(),
         notice: String::new(),
-        metrics: (0..=NETWORK_UPLOAD_INDEX)
+        metrics: (0..=CUSTOM_LOSS)
             .map(|_| MetricSnapshot {
                 confirmed_at: None,
                 name: "Métrica de teste",
@@ -698,6 +732,7 @@ fn test_snapshot() -> Snapshot {
         cpu_power_status: None,
         game_latency_status: None,
         custom_ping_metrics: Vec::new(),
+        custom_quality: Default::default(),
         custom_ping_status: Vec::new(),
         network_interfaces: Arc::from([]),
         network_interface: None,

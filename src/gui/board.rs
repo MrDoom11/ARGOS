@@ -13,15 +13,19 @@ use super::appearance::{Appearance, Theme};
 use super::ping_targets::normalize_target;
 use crate::game_network::custom_ping::MAX_TARGETS;
 use crate::storage;
+#[cfg(test)]
+use crate::watch::CUSTOM_PING_INDEX;
 use crate::watch::{
-    CPU_POWER_INDEX, CPU_TEMPERATURE_INDEX, CPU_USAGE_INDEX, CUSTOM_PING_INDEX, CpuMetrics,
-    DEFAULT_FPS_CEILING, FRAME_SENSOR_START, GUI_INTERVALS_MS, NETWORK_DOWNLOAD_INDEX,
-    NETWORK_UPLOAD_INDEX, RAM_USED_INDEX, STORAGE_SENSOR_COUNT, STORAGE_SENSORS, sensor_catalog,
+    CPU_POWER_INDEX, CPU_TEMPERATURE_INDEX, CPU_USAGE_INDEX, CpuMetrics, DEFAULT_FPS_CEILING,
+    FRAME_SENSOR_START, GUI_INTERVALS_MS, NETWORK_DOWNLOAD_INDEX, NETWORK_UPLOAD_INDEX,
+    RAM_USED_INDEX, STORAGE_SENSOR_COUNT, STORAGE_SENSORS, sensor_catalog,
 };
+use crate::watch::{CUSTOM_METRICS, GAME_JITTER, GAME_LATENCY_INDEX, GAME_LOSS, WHEA_INDEX};
 
-pub(super) const MAX_COLUMNS: usize = 6;
-pub(super) const MAX_ROWS: usize = 4;
-pub(super) const MAX_SLOTS: usize = 64;
+pub(super) const MAX_COLUMNS: usize = 10;
+pub(super) const MAX_ROWS: usize = 10;
+pub(super) const MAX_SLOTS: usize = MAX_COLUMNS * MAX_ROWS;
+pub(super) const MAX_ALIAS: usize = 48;
 pub(super) const INITIAL_SENSORS: [usize; 4] = [
     CPU_USAGE_INDEX,
     CPU_TEMPERATURE_INDEX,
@@ -49,6 +53,7 @@ pub(super) struct DropdownSettings {
     pub(super) monitor: Option<String>,
     pub(super) alignment: u8,
     pub(super) width: u8,
+    pub(super) dwell_ms: u16,
     pub(super) hotkey: Option<DropdownHotkey>,
 }
 
@@ -59,16 +64,21 @@ impl Default for DropdownSettings {
             monitor: None,
             alignment: 50,
             width: 30,
+            dwell_ms: Self::DEFAULT_DWELL_MS,
             hotkey: None,
         }
     }
 }
 
 impl DropdownSettings {
+    pub(super) const MIN_WIDTH: u8 = 5;
+    pub(super) const MAX_DWELL_MS: u16 = 1000;
+    pub(super) const DEFAULT_DWELL_MS: u16 = 150;
+    pub(super) const DWELL_STEP_MS: u16 = 50;
     fn encode(&self) -> String {
         let mut text = format!(
-            "{VERSION}\nenabled={}\nalignment={}\nwidth={}\n",
-            self.enabled, self.alignment, self.width,
+            "{VERSION}\nenabled={}\nalignment={}\nwidth={}\ndwell_ms={}\n",
+            self.enabled, self.alignment, self.width, self.dwell_ms,
         );
         if let Some(monitor) = &self.monitor {
             let _ = writeln!(text, "monitor={}", hex::encode(monitor));
@@ -102,8 +112,15 @@ impl DropdownSettings {
                     }
                 }
                 "width" => {
-                    if let Ok(width @ 5..=100) = value.parse() {
+                    if let Ok(width @ Self::MIN_WIDTH..=100) = value.parse() {
                         settings.width = width;
+                    }
+                }
+                "dwell_ms" => {
+                    if let Ok(ms @ 0..=Self::MAX_DWELL_MS) = value.parse::<u16>()
+                        && ms.is_multiple_of(Self::DWELL_STEP_MS)
+                    {
+                        settings.dwell_ms = ms;
                     }
                 }
                 "monitor" => {
@@ -164,20 +181,41 @@ impl DropdownHotkey {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct GpuSensor {
     gpu_id: String,
     base: usize,
     persistent: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DeviceSensor {
     Gpu(GpuSensor),
     Storage { id: String, metric: usize },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Display {
+    Graph,
+    Value,
+    Bar,
+    State,
+    Counter,
+    List,
+}
+
+impl Display {
+    pub(super) const MODES: [(Self, &'static str); 6] = [
+        (Self::Graph, "Gráfico"),
+        (Self::Value, "Valor"),
+        (Self::Bar, "Barra"),
+        (Self::State, "Estado"),
+        (Self::Counter, "Contador"),
+        (Self::List, "Lista"),
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Board {
     pub(super) columns: usize,
     pub(super) rows: usize,
@@ -192,6 +230,9 @@ pub(super) struct Board {
     pub(super) appearance: Appearance,
     pub(super) dropdown: DropdownSettings,
     pub(super) run_as_admin: bool,
+    // The leading sensor is unique across the board and travels with its panel.
+    displays: BTreeMap<usize, Display>,
+    aliases: BTreeMap<usize, String>,
     colors: Vec<Option<u32>>,
     device_sensors: Vec<DeviceSensor>,
 }
@@ -212,6 +253,8 @@ impl Board {
             appearance: Appearance::default(),
             dropdown: DropdownSettings::default(),
             run_as_admin: false,
+            displays: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             colors: vec![None; sensor_catalog().count()],
             device_sensors: Vec::new(),
         };
@@ -220,20 +263,22 @@ impl Board {
     }
 
     pub(super) fn load() -> Option<Self> {
-        Self::load_from(&config_path()?)
+        let path = config_path()?;
+        if !env!("CARGO_PKG_VERSION_PRE").is_empty() && !path.exists() {
+            // Import the stable layout once without modifying the installed version.
+            let stable = path.parent()?.parent()?.join(DASHBOARD_CONFIG);
+            if let Some(mut board) = Self::load_from(&stable) {
+                board.dropdown.enabled = false;
+                board.run_as_admin = false;
+                let _ = board.save();
+                return Some(board);
+            }
+        }
+        Self::load_from(&path)
     }
 
     fn load_from(path: &Path) -> Option<Self> {
-        let dashboard = match File::open(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                File::open(path.with_file_name(LEGACY_DASHBOARD_CONFIG))
-            }
-            result => result,
-        };
-        let mut board = dashboard
-            .ok()
-            .and_then(|file| read_config(file, MAX_CONFIG_BYTES))
-            .and_then(|text| Self::decode(&text));
+        let mut board = Self::read_dashboard(path);
         if let Some(dropdown) = File::open(path.with_file_name(DROPDOWN_CONFIG))
             .ok()
             .and_then(|file| read_config(file, MAX_DROPDOWN_CONFIG_BYTES))
@@ -244,6 +289,85 @@ impl Board {
                 .dropdown = dropdown;
         }
         board
+    }
+
+    fn read_dashboard(path: &Path) -> Option<Self> {
+        let file = match File::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                File::open(path.with_file_name(LEGACY_DASHBOARD_CONFIG))
+            }
+            result => result,
+        }
+        .ok()?;
+        Self::decode(&read_config(file, MAX_CONFIG_BYTES)?)
+    }
+
+    pub(super) fn stable_layout() -> Option<Self> {
+        if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            return None;
+        }
+        let path = config_path()?;
+        Self::read_dashboard(&path.parent()?.parent()?.join(DASHBOARD_CONFIG))
+            .filter(|board| !board.panels.is_empty())
+    }
+
+    // Device slots are allocated monotonically. Discovery may have added more
+    // slots since the edit, and an active menu can already refer to those IDs.
+    pub(super) fn restore_edit(&mut self, mut previous: Self) {
+        previous.window_bounds = self.window_bounds;
+        previous.run_as_admin = self.run_as_admin;
+        previous.device_sensors = std::mem::take(&mut self.device_sensors);
+        previous.colors.resize(self.colors.len(), None);
+        *self = previous;
+    }
+
+    // Stable and preview profiles may register the same devices in a different
+    // order. Translate their slots by device ID before checking for duplicates.
+    pub(super) fn recovered_layout(&self, stable: &Self) -> Option<Self> {
+        if stable.panels.is_empty() {
+            return None;
+        }
+        let mut result = self.clone();
+        result.panels.clear();
+        result.displays.clear();
+        let mut restored = HashSet::new();
+        for (index, panel) in stable.panels.iter().enumerate() {
+            let mut translated = Vec::with_capacity(panel.len());
+            for &id in panel {
+                let slot = match stable.device_sensor(id) {
+                    Some(DeviceSensor::Gpu(gpu)) => {
+                        result.register_gpu_sensor(&gpu.gpu_id, gpu.persistent, gpu.base)
+                    }
+                    Some(DeviceSensor::Storage { id, metric }) => {
+                        result.register_storage_sensor(id, *metric)
+                    }
+                    None => id,
+                };
+                if restored.insert(slot) {
+                    translated.push(slot);
+                    result.set_color(slot, stable.color(id));
+                }
+            }
+            result.panels.push(translated);
+            result.set_display(index, stable.display(index));
+        }
+        for (index, panel) in self.panels.iter().enumerate() {
+            let extra: Vec<_> = panel
+                .iter()
+                .copied()
+                .filter(|id| !restored.contains(id))
+                .collect();
+            if extra.is_empty() {
+                continue;
+            }
+            if result.panels.len() >= MAX_SLOTS {
+                return None;
+            }
+            let target = result.panels.len();
+            result.panels.push(extra);
+            result.set_display(target, self.display(index));
+        }
+        Some(result)
     }
 
     pub(super) fn save(&self) -> io::Result<()> {
@@ -378,7 +502,7 @@ impl Board {
         }
         let mut changed = false;
         for base in 0..CPU_USAGE_INDEX {
-            if !self.contains(base) && self.color(base).is_none() {
+            if !self.contains(base) && self.color(base).is_none() && self.alias(base).is_none() {
                 continue;
             }
             let slot = self.register_gpu_sensor(gpu_id, true, base);
@@ -390,8 +514,16 @@ impl Board {
                     *sensor = slot;
                 }
             }
+            if let Some(view) = self.displays.remove(&base)
+                && !already_bound
+            {
+                self.displays.insert(slot, view);
+            }
             if let Some(color) = self.colors[base].take() {
                 self.colors[slot].get_or_insert(color);
+            }
+            if let Some(alias) = self.aliases.remove(&base) {
+                self.aliases.entry(slot).or_insert(alias);
             }
             changed = true;
         }
@@ -414,16 +546,59 @@ impl Board {
         }
     }
 
+    pub(super) fn update_targets(&mut self, targets: Vec<String>) {
+        self.ping_targets = targets;
+        for id in CUSTOM_METRICS {
+            if let Some(index) = self.panels.iter().position(|panel| panel.contains(&id))
+                && !self.supports(index, self.display(index))
+            {
+                self.displays.remove(&id);
+            }
+        }
+    }
+
     pub(super) fn active_ping_targets(&self) -> &[String] {
-        if self.contains(CUSTOM_PING_INDEX) {
+        if CUSTOM_METRICS.iter().any(|&id| self.contains(id)) {
             &self.ping_targets
         } else {
             &[]
         }
     }
 
+    pub(super) fn game_enabled(&self) -> bool {
+        [GAME_LATENCY_INDEX, GAME_JITTER, GAME_LOSS]
+            .iter()
+            .any(|&id| self.contains(id))
+    }
+
     pub(super) fn network_enabled(&self) -> bool {
         self.contains(NETWORK_DOWNLOAD_INDEX) || self.contains(NETWORK_UPLOAD_INDEX)
+    }
+
+    pub(super) fn alias(&self, sensor: usize) -> Option<&str> {
+        self.aliases.get(&sensor).map(String::as_str)
+    }
+
+    pub(super) fn set_alias(&mut self, sensor: usize, value: &str) -> bool {
+        let name = value.trim();
+        if name.is_empty() {
+            return self.aliases.remove(&sensor).is_some();
+        }
+        if self.sensor_unit(sensor).is_none()
+            || self.alias(sensor) == Some(name)
+            || name.encode_utf16().count() > MAX_ALIAS
+            || name.chars().any(char::is_control)
+        {
+            return false;
+        }
+        self.aliases.insert(sensor, name.to_owned());
+        true
+    }
+
+    pub(super) fn clear_colors(&mut self) -> bool {
+        let changed = self.colors.iter().any(Option::is_some);
+        self.colors.fill(None);
+        changed
     }
 
     pub(super) fn color(&self, sensor: usize) -> Option<u32> {
@@ -443,7 +618,11 @@ impl Board {
 
     pub(super) fn toggle(&mut self, sensor: usize, first_slot: usize) {
         if let Some(index) = self.panels.iter().position(|panel| panel.contains(&sensor)) {
+            let old = self.displays.remove(&self.panels[index][0]);
             self.panels[index].retain(|&entry| entry != sensor);
+            if let Some(view) = old {
+                self.set_display(index, view);
+            }
             if self.panels[index].is_empty() {
                 self.remove_empty_panel(index);
             }
@@ -474,6 +653,84 @@ impl Board {
         true
     }
 
+    fn default_display(&self, slot: usize) -> Display {
+        if slot == WHEA_INDEX {
+            Display::Counter
+        } else if self.sensor_unit(slot) == Some("") {
+            Display::State
+        } else {
+            Display::Graph
+        }
+    }
+
+    pub(super) fn display(&self, index: usize) -> Display {
+        let Some(&first) = self.panels.get(index).and_then(|p| p.first()) else {
+            return Display::Graph;
+        };
+        self.displays
+            .get(&first)
+            .copied()
+            .unwrap_or_else(|| self.default_display(first))
+    }
+
+    pub(super) fn supports(&self, index: usize, view: Display) -> bool {
+        let Some(panel) = self.panels.get(index).filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let first = panel[0];
+        if panel.len() > 1 {
+            return match view {
+                Display::Graph => self.mergeable_panel_unit(index).is_some(),
+                Display::List => panel.len() <= 3,
+                _ => false,
+            };
+        }
+        let default = self.default_display(first);
+        if default != Display::Graph {
+            return view == default;
+        }
+        if CUSTOM_METRICS.contains(&first) && self.ping_targets.len() > 1 {
+            return matches!(view, Display::Graph | Display::List);
+        }
+        match view {
+            Display::Value | Display::Graph => true,
+            Display::Bar => matches!(self.sensor_unit(first), Some("%" | " MiB" | " GiB" | " W")),
+            _ => false,
+        }
+    }
+
+    pub(super) fn set_display(&mut self, index: usize, view: Display) -> bool {
+        if !self.supports(index, view) || self.display(index) == view {
+            return false;
+        }
+        let first = self.panels[index][0];
+        // A mixed list may start with a state or counter.
+        if view == self.default_display(first) {
+            self.displays.remove(&first);
+        } else {
+            self.displays.insert(first, view);
+        }
+        true
+    }
+
+    pub(super) fn can_group(&self, source: usize, target: usize) -> bool {
+        let Some((a, b)) = self.panels.get(source).zip(self.panels.get(target)) else {
+            return false;
+        };
+        source != target
+            && !a.is_empty()
+            && !b.is_empty()
+            && a.len() + b.len() <= 3
+            && !a.iter().chain(b).any(|id| CUSTOM_METRICS.contains(id))
+    }
+
+    pub(super) fn group(&mut self, source: usize, target: usize) -> bool {
+        if !self.can_group(source, target) {
+            return false;
+        }
+        self.combine(source, target, Display::List)
+    }
+
     pub(super) fn can_merge(&self, source: usize, target: usize) -> bool {
         source != target
             && self
@@ -486,8 +743,15 @@ impl Board {
         if !self.can_merge(source, target) {
             return false;
         }
+        self.combine(source, target, Display::Graph)
+    }
+
+    fn combine(&mut self, source: usize, target: usize, view: Display) -> bool {
+        self.displays.remove(&self.panels[source][0]);
+        self.displays.remove(&self.panels[target][0]);
         let mut series = std::mem::take(&mut self.panels[source]);
         self.panels[target].append(&mut series);
+        self.set_display(target, view);
         self.remove_empty_panel(source);
         true
     }
@@ -524,10 +788,12 @@ impl Board {
                 }
             }
         }
+        self.displays.remove(&self.panels[panel][0]);
         true
     }
 
     pub(super) fn reset_selection(&mut self, active: impl IntoIterator<Item = usize>) {
+        self.displays.clear();
         let mut seen = vec![false; self.colors.len()];
         self.panels = active
             .into_iter()
@@ -558,10 +824,15 @@ impl Board {
 
     fn mergeable_panel_unit(&self, index: usize) -> Option<&'static str> {
         let sensor = *self.panels.get(index)?.first()?;
-        if sensor == CUSTOM_PING_INDEX {
-            return None;
-        }
-        self.sensor_unit(sensor)
+        let unit = self.sensor_unit(sensor)?;
+        self.panels[index]
+            .iter()
+            .all(|&id| {
+                !CUSTOM_METRICS.contains(&id)
+                    && self.default_display(id) == Display::Graph
+                    && self.sensor_unit(id) == Some(unit)
+            })
+            .then_some(unit)
     }
 
     fn encode(&self) -> String {
@@ -599,7 +870,24 @@ impl Board {
                 .iter()
                 .filter_map(|&sensor| self.encode_sensor_key(sensor, &catalog))
                 .collect();
+            if let Some(view) = panel.first().and_then(|id| self.displays.get(id)) {
+                let _ = writeln!(
+                    text,
+                    "view={}",
+                    match view {
+                        Display::Value => "value",
+                        Display::Bar => "bar",
+                        Display::List => "list",
+                        _ => "graph",
+                    }
+                );
+            }
             let _ = writeln!(text, "panel={}", keys.join(","));
+        }
+        for (&sensor, name) in &self.aliases {
+            if let Some(key) = self.encode_sensor_key(sensor, &catalog) {
+                let _ = writeln!(text, "alias.{key}={name}");
+            }
         }
         for (sensor, &color) in self.colors.iter().enumerate() {
             if let Some(color) = color
@@ -681,6 +969,7 @@ impl Board {
         let mut seen = HashSet::new();
         let mut board = Self::new([]);
         let mut has_panel_entries = false;
+        let mut requested = None;
         for (key, value) in lines.filter_map(|line| line.split_once('=')) {
             let value = value.trim();
             match key.trim() {
@@ -751,7 +1040,16 @@ impl Board {
                         board.ping_targets.push(target);
                     }
                 }
+                "view" => {
+                    requested = match value {
+                        "list" => Some(Display::List),
+                        "value" => Some(Display::Value),
+                        "bar" => Some(Display::Bar),
+                        _ => None,
+                    }
+                }
                 "panel" => {
+                    let view = requested.take();
                     if board.panels.len() >= MAX_SLOTS {
                         continue;
                     }
@@ -767,13 +1065,24 @@ impl Board {
                         let unit = board.sensor_unit(sensor);
                         // Registros editados com unidades distintas viram painéis separados.
                         if let Some(offset) = board.panels[first..].iter().position(|panel| {
-                            sensor != CUSTOM_PING_INDEX
-                                && panel[0] != CUSTOM_PING_INDEX
-                                && board.sensor_unit(panel[0]) == unit
+                            !CUSTOM_METRICS.contains(&sensor)
+                                && !CUSTOM_METRICS.contains(&panel[0])
+                                && if view == Some(Display::List) {
+                                    panel.len() < 3
+                                } else {
+                                    board.default_display(sensor) == Display::Graph
+                                        && board.default_display(panel[0]) == Display::Graph
+                                        && board.sensor_unit(panel[0]) == unit
+                                }
                         }) {
                             board.panels[first + offset].push(sensor);
                         } else if board.panels.len() < MAX_SLOTS {
                             board.panels.push(vec![sensor]);
+                        }
+                    }
+                    if let Some(mode) = view {
+                        for index in first..board.panels.len() {
+                            board.set_display(index, mode);
                         }
                     }
                     if board.panels.len() == first {
@@ -786,6 +1095,10 @@ impl Board {
                         && let Some(sensor) = board.decode_sensor_key(key, &catalog)
                     {
                         board.set_color(sensor, Some(color));
+                    } else if let Some(key) = key.strip_prefix("alias.")
+                        && let Some(sensor) = board.decode_sensor_key(key, &catalog)
+                    {
+                        board.set_alias(sensor, value);
                     }
                 }
             }
@@ -852,8 +1165,13 @@ fn bounded(text: &str, max: usize) -> Option<usize> {
 
 pub(super) fn config_path() -> Option<PathBuf> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    root.is_absolute()
-        .then(|| root.join("ARGOS").join(DASHBOARD_CONFIG))
+    root.is_absolute().then(|| {
+        let mut base = root.join("ARGOS");
+        if !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            base.push("Preview");
+        }
+        base.join(DASHBOARD_CONFIG)
+    })
 }
 
 fn read_config(file: File, max_bytes: u64) -> Option<String> {
@@ -891,6 +1209,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ten_by_ten_round_trips_the_last_cell_and_hidden_sensor_names() {
+        let mut board = Board::new([CPU_USAGE_INDEX, RAM_USED_INDEX]);
+        board.columns = 10;
+        board.rows = 10;
+        assert!(board.set_alias(CPU_USAGE_INDEX, "  Uso = núcleos & threads  "));
+        assert!(board.set_alias(RAM_USED_INDEX, "Memória disponível"));
+        assert!(board.move_panel(0, 99));
+        board.toggle(RAM_USED_INDEX, 0);
+        let mut next = Board::decode(&board.encode()).unwrap();
+        assert_eq!((next.columns, next.rows, next.panels.len()), (10, 10, 100));
+        assert_eq!(next.panels[99], [CPU_USAGE_INDEX]);
+        assert_eq!(next.alias(CPU_USAGE_INDEX), Some("Uso = núcleos & threads"));
+        assert_eq!(next.alias(RAM_USED_INDEX), Some("Memória disponível"));
+        assert!(!next.set_alias(RAM_USED_INDEX, "a\nrows=1"));
+        assert!(!next.set_alias(CPU_USAGE_INDEX, &"x".repeat(MAX_ALIAS + 1)));
+        assert!(next.set_alias(CPU_USAGE_INDEX, "   "));
+        assert_eq!(
+            Board::decode(&next.encode())
+                .unwrap()
+                .alias(CPU_USAGE_INDEX),
+            None
+        );
+    }
+
+    #[test]
+    fn device_names_follow_the_sensor_on_two_gpus_and_two_disks() {
+        let mut b = Board::new([]);
+        let first = b.register_gpu_sensor("nvidia:GPU-123", true, 0);
+        let second = b.register_gpu_sensor("radeon:pci:01:00.0", true, 0);
+        let c = b.register_storage_sensor("11111111-1111-1111-1111-111111111111", 0);
+        let d = b.register_storage_sensor("22222222-2222-2222-2222-222222222222", 0);
+        for (id, name) in [
+            (d, "Jogos"),
+            (second, "Integrada"),
+            (c, "Sistema"),
+            (first, "Dedicada"),
+        ] {
+            b.toggle(id, 0);
+            assert!(b.set_alias(id, name));
+        }
+        assert!(b.merge(3, 1));
+        let restored = Board::decode(&b.encode()).unwrap();
+        let names = restored
+            .panels
+            .iter()
+            .flatten()
+            .map(|&id| restored.alias(id).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Jogos", "Integrada", "Dedicada", "Sistema"]);
+    }
+
+    #[test]
     fn gpu_history_follows_configured_curves_across_pages_and_devices() {
         let mut board = Board::new([0, 2, CPU_USAGE_INDEX]);
         let bound = board.register_gpu_sensor("gpu-test", false, 3);
@@ -915,6 +1285,81 @@ mod tests {
             keys,
             ["cpu-usage", "cpu-temperature", "ram-used", "present-fps"]
         );
+    }
+
+    #[test]
+    fn recovery_maps_devices_preserves_extra_views_and_can_be_reverted() {
+        const VOLUME: &str = "11111111-1111-1111-1111-111111111111";
+        let mut stable = Board::new([CPU_USAGE_INDEX]);
+        let gpu = stable.register_gpu_sensor("nvidia:test", true, 0);
+        let disk = stable.register_storage_sensor(VOLUME, 0);
+        stable.toggle(gpu, 0);
+        stable.toggle(disk, 0);
+        stable.set_color(gpu, Some(0x123456));
+        let mut current = Board::new([WHEA_INDEX, CPU_USAGE_INDEX]);
+        let current_disk = current.register_storage_sensor(VOLUME, 0);
+        let current_gpu = current.register_gpu_sensor("nvidia:test", true, 0);
+        current.toggle(current_disk, 0);
+        current.appearance.opacity = 70;
+        current.columns = 5;
+        let mut recovered = current.recovered_layout(&stable).unwrap();
+        assert_eq!(
+            recovered.panels,
+            [
+                vec![CPU_USAGE_INDEX],
+                vec![current_gpu],
+                vec![current_disk],
+                vec![WHEA_INDEX]
+            ]
+        );
+        assert_eq!(recovered.color(current_gpu), Some(0x123456));
+        assert_eq!(recovered.display(3), Display::Counter);
+        assert_eq!(recovered.columns, 5);
+        assert_eq!(recovered.appearance.opacity, 70);
+        assert_eq!(recovered.recovered_layout(&stable), Some(recovered.clone()));
+        recovered.restore_edit(current.clone());
+        assert_eq!(recovered, current);
+        stable.panels.resize(MAX_SLOTS, Vec::new());
+        assert!(current.recovered_layout(&stable).is_none());
+    }
+
+    #[test]
+    fn manually_selected_sensors_reopen_in_mixed_panels() {
+        use crate::watch::{BUSIEST_INDEX, GAME_JITTER, GAME_LOSS};
+        let mut board = Board::new([CPU_USAGE_INDEX, BUSIEST_INDEX, GAME_JITTER, GAME_LOSS]);
+        assert!(board.set_display(1, Display::Bar));
+        assert!(board.group(3, 2));
+        assert_eq!(board.panels[0], [CPU_USAGE_INDEX]);
+        assert!(board.game_enabled());
+        assert_eq!(board.display(2), Display::List);
+        assert_eq!(Board::decode(&board.encode()), Some(board));
+    }
+
+    #[test]
+    fn mixed_views_move_persist_split_and_keep_device_identity() {
+        let mut board = Board::new([WHEA_INDEX, CPU_USAGE_INDEX, FRAME_SENSOR_START, 0]);
+        assert_eq!(board.display(0), Display::Counter);
+        assert!(!board.set_display(0, Display::Graph));
+        assert!(board.set_display(1, Display::Bar));
+        assert!(board.set_display(2, Display::Value));
+        assert!(board.move_panel(2, 3));
+        assert_eq!(board.display(3), Display::Value);
+        assert_eq!(Board::decode(&board.encode()), Some(board));
+        let mut board = Board::new([WHEA_INDEX, CPU_USAGE_INDEX, FRAME_SENSOR_START, 0]);
+        assert!(board.group(1, 0));
+        assert!(board.group(1, 0));
+        assert!(!board.group(1, 0));
+        assert!(!board.supports(0, Display::Graph));
+        let mut restored = Board::decode(&board.encode()).unwrap();
+        assert_eq!(restored, board);
+        restored.toggle(WHEA_INDEX, 0);
+        assert_eq!(restored.display(0), Display::List);
+        assert!(restored.split(0));
+        assert_eq!(restored.display(0), Display::Graph);
+        assert!(restored.set_display(2, Display::Value));
+        restored.bind_legacy_gpu("nvidia:test");
+        assert_eq!(restored.display(2), Display::Value);
+        assert_eq!(Board::decode(&restored.encode()), Some(restored));
     }
 
     #[test]
@@ -1149,6 +1594,7 @@ mod tests {
             monitor: Some(r"\\?\DISPLAY#ARGOS#5&abc&0&UID17#{e6f07b5f}".into()),
             alignment: 0,
             width: 100,
+            dwell_ms: 750,
             hotkey: DropdownHotkey::new(MOD_CONTROL | MOD_SHIFT, u32::from(VK_F8)),
         };
         assert!(board.dropdown.hotkey.is_some());
@@ -1157,6 +1603,24 @@ mod tests {
             Some(board.dropdown.clone())
         );
         assert_eq!(board.encode(), dashboard);
+    }
+
+    #[test]
+    fn trigger_range_and_legacy_dwell_are_preserved() {
+        let old = DropdownSettings::decode("version=1\nenabled=true\nwidth=75\n").unwrap();
+        assert_eq!((old.width, old.dwell_ms), (75, 150));
+        for (width, dwell_ms) in [(5, 0), (37, 350), (100, 1000)] {
+            let config = DropdownSettings {
+                width,
+                dwell_ms,
+                ..old.clone()
+            };
+            assert_eq!(DropdownSettings::decode(&config.encode()), Some(config));
+        }
+        for invalid in ["-1", "1001", "123", "abc"] {
+            let source = format!("version=1\ndwell_ms={invalid}\n");
+            assert_eq!(DropdownSettings::decode(&source).unwrap().dwell_ms, 150);
+        }
     }
 
     #[test]
