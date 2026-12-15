@@ -7,10 +7,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -35,7 +36,14 @@ pub(super) fn spawn(
     installed: Option<&Path>,
     restart: bool,
 ) -> Result<(), String> {
+    // Resolve and validate the canonical job, but give Explorer a regular Win32
+    // path from the profile. The worker independently resolves it before use.
     let directory = job_directory(directory)?;
+    let launch_dir = super::root()?.join(
+        directory
+            .file_name()
+            .ok_or("Pasta de atualização inválida.")?,
+    );
     let (release, _, _package_guard) = verified_package(&directory)?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("versão Cargo válida");
     require_newer(&release.version, &current)?;
@@ -52,30 +60,66 @@ pub(super) fn spawn(
     let created = process_created(unsafe { GetCurrentProcess() })?;
     let pid = std::process::id();
     let attempt = attempt_directory(&directory, pid, created);
-    fs::create_dir(&attempt).map_err(io_error)?;
+    fs::create_dir(&attempt)
+        .map_err(|error| format!("Falha ao criar a pasta do atualizador. {error}"))?;
     let worker = attempt.join(WORKER_EXE);
     if let Err(error) = copy_new(&executable, &worker) {
         let _ = fs::remove_dir(&attempt);
-        return Err(io_error(error));
+        return Err(format!("Falha ao copiar o atualizador. {error}"));
     }
 
-    let mut command = hidden(&worker);
+    let mut command = hidden(&attempt_directory(&launch_dir, pid, created).join(WORKER_EXE));
     command
-        .current_dir(&directory)
+        .current_dir(&launch_dir)
         .arg("apply-update")
         .arg(pid.to_string())
         .arg(created.to_string())
-        .arg(&directory)
+        .arg(&launch_dir)
         .arg(if restart { "1" } else { "0" });
     if let Some(installed) = installed {
         command.arg(installed);
     }
-    if let Err(error) = crate::desktop_child::spawn(quiet(&mut command)) {
+    if let Err(error) = launch_worker(quiet(&mut command), &attempt) {
         let _ = fs::remove_file(worker);
         let _ = fs::remove_dir(attempt);
-        return Err(io_error(error));
+        return Err(format!(
+            "Falha ao iniciar o atualizador na conta do Windows. {error}"
+        ));
     }
     Ok(())
+}
+
+// ShellExecute can return before the worker starts. Keep the panel open until
+// the worker confirms its identity, access to the job and ordinary permissions.
+fn launch_worker(command: &mut Command, attempt: &Path) -> io::Result<()> {
+    let pending = attempt.join("start.pending");
+    File::create_new(&pending)?;
+    if let Err(error) = crate::desktop_child::start_update(command) {
+        let _ = fs::remove_file(&pending);
+        return Err(error);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pending.try_exists()? {
+        if Instant::now() >= deadline {
+            // Cancel a delayed start. If the worker won the race, it is ready.
+            match fs::remove_file(&pending) {
+                Ok(()) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "O atualizador não confirmou a abertura em cinco segundos.",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn acknowledge_worker(attempt: &Path) -> io::Result<()> {
+    fs::remove_file(attempt.join("start.pending"))
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -113,6 +157,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String
         return Err("O atualizador precisa ser executado da pasta de trabalho.".into());
     }
 
+    acknowledge_worker(&attempt)
+        .map_err(|error| format!("Falha ao confirmar a abertura do atualizador. {error}"))?;
     wait_for_parent(pid, created)?;
     let root = super::root()?;
     let _update = lock(
@@ -566,29 +612,62 @@ fn process_created(process: HANDLE) -> Result<u64, String> {
 }
 
 fn wait_for_parent(pid: u32, created: u64) -> Result<(), String> {
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if handle.is_null() {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            return Ok(());
+    let deadline = Instant::now() + Duration::from_millis(u64::from(PARENT_TIMEOUT_MS));
+    let Some(process) = open_parent(deadline, || {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
         }
-        return Err(io_error(error));
-    }
-    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    })?
+    else {
+        return Ok(());
+    };
     // Um PID reutilizado indica que o processo original já terminou.
     if process_created(process.as_raw_handle())? != created {
         return Ok(());
     }
-    match unsafe { WaitForSingleObject(process.as_raw_handle(), PARENT_TIMEOUT_MS) } {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u32;
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), remaining) } {
         WAIT_OBJECT_0 => Ok(()),
         WAIT_TIMEOUT => Err("O painel anterior do ARGOS demorou a encerrar.".into()),
         _ => Err(io_error(io::Error::last_os_error())),
+    }
+}
+
+fn open_parent(
+    deadline: Instant,
+    mut open: impl FnMut() -> io::Result<OwnedHandle>,
+) -> Result<Option<OwnedHandle>, String> {
+    loop {
+        match open() {
+            Ok(handle) => return Ok(Some(handle)),
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                return Ok(None);
+            }
+            // A normal worker may not be allowed to open an elevated panel.
+            // Wait until Windows confirms its exit, bounded by the same deadline.
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Falha ao aguardar o encerramento do painel anterior. {error}"
+                ));
+            }
+        }
     }
 }
 
@@ -635,6 +714,73 @@ mod tests {
         let current = Version::parse("0.2.0+old").unwrap();
         assert!(require_newer(&Version::parse("0.2.0+new").unwrap(), &current).is_err());
         assert!(require_newer(&Version::parse("0.2.1").unwrap(), &current).is_ok());
+    }
+
+    #[test]
+    fn denied_access_waits_for_exit_but_never_implies_exit() {
+        let denied = || io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(open_parent(Instant::now(), || Err(denied())).is_err());
+        let mut tries = 0;
+        let result = open_parent(Instant::now() + Duration::from_secs(2), || {
+            tries += 1;
+            Err(if tries == 1 {
+                denied()
+            } else {
+                io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32)
+            })
+        });
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn worker_must_acknowledge_start_once_before_the_panel_closes() {
+        let attempt =
+            std::env::temp_dir().join(format!("argos-update-test-{}-á b", std::process::id()));
+        fs::create_dir(&attempt).unwrap();
+        let mut missing = hidden(&attempt.join("missing.exe"));
+        missing.current_dir(&attempt);
+        assert!(launch_worker(&mut missing, &attempt).is_err());
+        assert!(!attempt.join("start.pending").exists());
+
+        let mut command = hidden(&std::env::current_exe().unwrap());
+        command.current_dir(&attempt).args([
+            "--exact",
+            "--ignored",
+            "update::apply::tests::acknowledge_test_worker",
+        ]);
+        launch_worker(quiet(&mut command), &attempt).unwrap();
+        assert_eq!(
+            acknowledge_worker(&attempt).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // The child may still hold its working directory until the test harness exits.
+        for _ in 0..100 {
+            if fs::remove_dir(&attempt).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("test worker did not exit");
+    }
+
+    #[test]
+    #[ignore = "spawned by worker_must_acknowledge_start_once_before_the_panel_closes"]
+    fn acknowledge_test_worker() {
+        assert_eq!(
+            crate::instance::process_is_elevated(unsafe { GetCurrentProcess() }),
+            Some(false)
+        );
+        let directory = std::env::current_dir().unwrap();
+        assert!(
+            directory
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("argos-update-test-")
+        );
+        acknowledge_worker(&directory).unwrap();
     }
 
     #[test]

@@ -375,7 +375,7 @@ fn segment(left: i32, right: i32, y: i32, h: i32, i: usize, total: usize) -> REC
     let at = |n: usize| left + (right - left + 4) * n as i32 / total as i32;
     area(at(i), y, at(i + 1) - 4, y + h)
 }
-const CATEGORY_ICONS: [Icon; 8] = [
+const CATEGORY_ICONS: [Icon; 9] = [
     Icon::Layers,
     Icon::Cpu,
     Icon::Gpu,
@@ -384,8 +384,19 @@ const CATEGORY_ICONS: [Icon; 8] = [
     Icon::Network,
     Icon::Storage,
     Icon::Settings,
+    Icon::Application,
 ];
 fn sensor_icon(app: &Window, id: usize) -> Icon {
+    if crate::watch::APP_INDICES.contains(&id) {
+        use crate::apps::Resource::*;
+        return match crate::apps::RESOURCES[id - crate::watch::APP_START] {
+            Ram => Icon::Memory,
+            Vram | Gpu => Icon::Gpu,
+            Cpu => Icon::Cpu,
+            Disk => Icon::Storage,
+            Network => Icon::Network,
+        };
+    }
     if app.board.storage_sensor(id).is_some() {
         return Icon::Storage;
     }
@@ -474,8 +485,8 @@ fn row_icon(action: Action) -> Icon {
         _ => Settings,
     }
 }
-const CATEGORIES: [&str; 8] = [
-    "Ativos", "CPU", "GPU", "RAM", "FPS", "Rede", "Discos", "Sistema",
+const CATEGORIES: [&str; 9] = [
+    "Ativos", "CPU", "GPU", "RAM", "FPS", "Rede", "Discos", "Sistema", "Apps",
 ];
 impl Page {
     pub fn is_detail(self) -> bool {
@@ -801,7 +812,7 @@ impl Model {
         ui.body = false;
         for (i, &category) in CATEGORIES.iter().enumerate() {
             ui.add(
-                segment(X, R, TOP + 36 * (i / 4) as i32, 32, i % 4, 4),
+                segment(X, R, TOP + 36 * (i / 3) as i32, 32, i % 3, 3),
                 category,
                 Style::Button,
                 Filter(i),
@@ -809,7 +820,7 @@ impl Model {
             .icon(CATEGORY_ICONS[i])
             .checked(i == self.category);
         }
-        ui.y += 79;
+        ui.y += 115;
         ui.top = ui.y;
         ui.body = true;
         if let Some(t) = self.target {
@@ -902,6 +913,13 @@ impl Model {
                 }
             }
             6 => ui.commands(app, |m| app.storage_menu(m)),
+            8 => {
+                ui.label("Maior consumo por aplicativo")
+                    .icon(Icon::Application);
+                ui.commands(app, |m| app.sensor_items(m, crate::watch::APP_INDICES));
+                ui.label("Ranking de até 3 apps por recurso.");
+                ui.label("Disco e rede somam os dois sentidos em 1 s.");
+            }
             _ => ui.commands(app, |m| app.sensor_items(m, [WHEA_INDEX])),
         }
     }
@@ -933,6 +951,7 @@ impl Model {
             ),
             ("FPS · aplicativo, escala e teto", Action::Filter(4)),
             ("GPU · placas monitoradas", Action::Filter(2)),
+            ("Apps · maior consumo por aplicativo", Action::Filter(8)),
             ("Rede · adaptador e ping", Action::Filter(5)),
             (
                 "Preferências · iniciar, atualizar, restaurar",
@@ -964,7 +983,16 @@ impl Model {
                 } else {
                     format!("{device} · {base}")
                 };
-                if matches(&format!("{} {}", title, app.board.alias(id).unwrap_or(""))) {
+                let terms = if crate::watch::APP_INDICES.contains(&id) {
+                    "apps aplicativos processos ranking consumo"
+                } else {
+                    ""
+                };
+                if matches(&format!(
+                    "{} {} {terms}",
+                    title,
+                    app.board.alias(id).unwrap_or("")
+                )) {
                     if count == 0 {
                         ui.label("Sensores · lápis para renomear");
                     }

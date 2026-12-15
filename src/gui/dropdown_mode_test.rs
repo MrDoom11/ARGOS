@@ -428,7 +428,10 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
     ));
     assert!(find_submenu(cell.0, "Mesclar curvas com").is_none());
     assert!(app_menu_commands(move_chart).contains(&(MOVE_PANEL_FIRST + 1)));
-    assert!(app_menu_commands(submenu(root.0, "Sobre o ARGOS")).contains(&ABOUT_GUIDE));
+    let about = app_menu_commands(submenu(root.0, "Sobre o ARGOS"));
+    for command in [ABOUT_GUIDE, ABOUT_RELEASES, ABOUT_TWITCH] {
+        assert!(about.contains(&command));
+    }
     assert!(find_submenu(root.0, "ARGOS").is_none());
     assert!(find_submenu(root.0, "Atualizações").is_none());
     assert!(has_direct_command(root.0, UPDATE_CHECK));
@@ -460,7 +463,15 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
     )
     .unwrap();
     assert_submenu_icons(f2.0);
-    for group in ["CPU", "Memória", "GPU", "FPS", "Rede", "Armazenamento"] {
+    for group in [
+        "CPU",
+        "Memória",
+        "GPU",
+        "FPS",
+        "Rede",
+        "Armazenamento",
+        "Apps",
+    ] {
         assert_eq!(
             app_menu_commands(submenu(sensors, group)),
             app_menu_commands(submenu(f2.0, group)),
@@ -709,10 +720,11 @@ pub(in crate::gui) fn test_snapshot() -> Snapshot {
     Snapshot {
         at: Instant::now(),
         notice: String::new(),
-        metrics: (0..=CUSTOM_LOSS)
+        metrics: (0..crate::watch::APP_INDICES.end)
             .map(|_| MetricSnapshot {
                 confirmed_at: None,
                 name: "Métrica de teste",
+                ranking: None,
                 address_label: None,
                 remote_ip: None,
                 unit: "",

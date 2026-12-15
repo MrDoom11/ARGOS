@@ -7,9 +7,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject,
     DrawTextW, Ellipse, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, GetTextExtentPoint32W,
-    HDC, HGDIOBJ, IntersectClipRect, NONANTIALIASED_QUALITY, OUT_DEFAULT_PRECIS, PS_SOLID,
-    PolyPolyline, Polyline, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetDCBrushColor,
-    SetDCPenColor, SetTextColor, TRANSPARENT,
+    HDC, HGDIOBJ, IntersectClipRect, NONANTIALIASED_QUALITY, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+    PS_SOLID, PolyPolyline, Polyline, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
+    SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
 };
 
 use crate::watch::{MetricPoint, MetricSnapshot, Reading};
@@ -87,11 +87,6 @@ pub(super) fn paint(
             }
         })
         .collect();
-    let scale = if let Some(ceiling) = axis_ceiling {
-        Scale::fixed([ceiling].into_iter())
-    } else {
-        Scale::fixed(series.iter().map(|(metric, _, _, _)| metric.axis_max))
-    };
     // Restaurar o contexto evita que uma fonte continue selecionada após o desenho.
     let Some(_state) = SavedDc::new(dc) else {
         return;
@@ -101,9 +96,10 @@ pub(super) fn paint(
     unsafe {
         IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
         SetBkMode(dc, TRANSPARENT as i32);
-        SelectObject(dc, GetStockObject(DC_BRUSH));
+        // Only outline the card. The panel owns the shared background, including
+        // the exact marker used for per-pixel opacity on a layered window.
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, palette.background);
         SetDCPenColor(dc, palette.border);
         RoundRect(
             dc,
@@ -116,9 +112,27 @@ pub(super) fn paint(
         );
     }
 
+    if views.len() == 1 && first.ranking.is_some() {
+        paint_apps(
+            dc,
+            rect,
+            dpi,
+            &views[0],
+            PaintStyle {
+                display,
+                fonts,
+                palette,
+                axis_ceiling,
+                notice,
+            },
+        );
+        return;
+    }
+
     // Tiny 10 × 10 cells still show a live reading rather than disappearing.
     let flow = display == Display::Graph && views.len() >= 3;
-    if width < px(62) || height < px(if flow { 17 } else { 43 }) {
+    let app_list = display == Display::List && views.iter().any(|v| v.metric.ranking.is_some());
+    if !app_list && (width < px(62) || height < px(if flow { 17 } else { 43 })) {
         let view = &views[0];
         let value = live(view);
         fonts.detail[usize::from(palette.text_outline.is_some())].select(dc);
@@ -156,6 +170,11 @@ pub(super) fn paint(
         paint_display(dc, rect, dpi, &views, style);
         return;
     }
+    let scale = if let Some(ceiling) = axis_ceiling {
+        Scale::fixed([ceiling].into_iter())
+    } else {
+        Scale::fixed(series.iter().map(|(metric, _, _, _)| metric.axis_max))
+    };
     let left = rect.left + px(3);
     let right = rect.right - px(3);
     let legend_row = px(if height < px(100) { 12 } else { 15 });
@@ -309,6 +328,154 @@ fn ink(view: &SeriesView<'_>, value: Option<f64>, palette: Palette) -> COLORREF 
     }
 }
 
+fn app_rows<'a>(view: &'a SeriesView<'_>) -> Result<&'a [crate::apps::Entry], &'static str> {
+    use crate::apps::Ranking;
+    match &view.metric.ranking {
+        Some(Ranking::Ready(_)) if live(view).is_none() => Err("N/D"),
+        Some(Ranking::Ready(rows)) if rows.is_empty() => Err("Sem atividade"),
+        Some(Ranking::Ready(rows)) => Ok(rows),
+        Some(Ranking::Pending) => Err("Coletando…"),
+        Some(Ranking::Denied) => Err("Requer admin"),
+        _ => Err("N/D"),
+    }
+}
+
+fn app_value(unit: &str, value: f64) -> String {
+    match unit {
+        " MiB/s" if value < 1.0 => readout(" KiB/s", Some(value * 1024.0)),
+        " Mbps" if value < 1.0 => readout(" kbps", Some(value * 1000.0)),
+        _ => readout(unit, Some(value)),
+    }
+}
+
+fn paint_apps(dc: HDC, rect: RECT, dpi: u32, view: &SeriesView<'_>, style: PaintStyle<'_>) {
+    let PaintStyle {
+        fonts,
+        palette,
+        display,
+        ..
+    } = style;
+    let px = |n: i32| (n * dpi as i32 + 48) / 96;
+    let outline = palette.text_outline;
+    let variant = usize::from(outline.is_some());
+    let narrow = rect.right - rect.left < px(112);
+    let pad = px(if narrow { 3 } else { 7 });
+    let (left, right) = (rect.left + pad, rect.right - pad);
+    let top = rect.top + px(2);
+    let bottom = rect.bottom - px(3);
+    let has_header = bottom - top >= px(if narrow { 43 } else { 30 });
+    let mut body = top;
+    if has_header {
+        body += px(16);
+        fonts.legend[variant].select(dc);
+        text(
+            dc,
+            (left, top, right, body),
+            &view.label(narrow),
+            palette.text,
+            outline,
+            DT_LEFT,
+        );
+    }
+    let rows = match app_rows(view) {
+        Ok(rows) => rows,
+        Err(reason) => {
+            if let Some(message) = style.notice {
+                paint_notice(
+                    dc,
+                    RECT {
+                        left,
+                        top: body,
+                        right,
+                        bottom,
+                    },
+                    message,
+                    fonts,
+                    palette,
+                    0,
+                    variant,
+                );
+            } else {
+                fonts.legend[variant].select(dc);
+                text(
+                    dc,
+                    (left, body, right, bottom),
+                    reason,
+                    palette.muted,
+                    outline,
+                    DT_CENTER,
+                );
+            }
+            return;
+        }
+    };
+    let limit = if display == Display::Value { 1 } else { 3 };
+    let room = ((bottom - body) / px(if narrow { 28 } else { 17 })).max(1) as usize;
+    let count = rows.len().min(limit).min(room);
+    let stacked = count == 1 && bottom - body >= px(32) || narrow && bottom - body >= px(25);
+    let row = ((bottom - body) / count as i32).min(px(if stacked { 60 } else { 33 }));
+    let origin = body + (bottom - body - row * count as i32) / 2;
+    for (i, entry) in rows.iter().take(count).enumerate() {
+        let y = origin + row * i as i32;
+        let color = ink(view, Some(entry.value), palette);
+        let value = app_value(view.metric.unit, entry.value);
+        let name = &entry.name;
+        if stacked {
+            let split = y + row.min(px(35)) / 2;
+            fonts.legend[variant].select(dc);
+            text(
+                dc,
+                (left, y, right, split),
+                name,
+                palette.text,
+                outline,
+                DT_CENTER,
+            );
+            for (j, height) in [14, 20, 28, 38].into_iter().enumerate().rev() {
+                if px(height + 3) > y + row - split {
+                    continue;
+                }
+                fonts.numbers[j][variant].select(dc);
+                if text_width(dc, &value) <= right - left {
+                    break;
+                }
+                fonts.detail[variant].select(dc);
+            }
+            text(
+                dc,
+                (left, split, right, y + row),
+                &value,
+                color,
+                outline,
+                DT_CENTER,
+            );
+        } else {
+            fonts.legend[variant].select(dc);
+            if row >= px(19) && right - left >= px(172) {
+                fonts.numbers[0][variant].select(dc);
+            }
+            let boundary = (right - text_width(dc, &value) - px(2)).max(left + (right - left) / 3);
+            text(
+                dc,
+                (boundary, y, right, y + row),
+                &value,
+                color,
+                outline,
+                DT_RIGHT,
+            );
+            fonts.legend[variant].select(dc);
+            text(
+                dc,
+                (left, y, boundary - px(3), y + row),
+                name,
+                palette.text,
+                outline,
+                DT_LEFT,
+            );
+        }
+    }
+}
+
 fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style: PaintStyle<'_>) {
     let PaintStyle {
         fonts,
@@ -322,8 +489,14 @@ fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style:
     let variant = usize::from(outline.is_some());
     let left = rect.left + px(7);
     let right = rect.right - px(7);
-    let top = rect.top + px(3);
-    let bottom = rect.bottom - px(3);
+    let app_list = display == Display::List && views.iter().any(|v| v.metric.ranking.is_some());
+    let inset = if app_list && rect.bottom - rect.top < px(43) {
+        px(1)
+    } else {
+        px(3)
+    };
+    let top = rect.top + inset;
+    let bottom = rect.bottom - inset;
     let width = right - left;
     let height = bottom - top;
     let view = &views[0];
@@ -364,6 +537,7 @@ fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style:
         );
     }
     if let Some(message) = notice
+        && !app_list
         && views.iter().all(|v| live(v).is_none())
     {
         paint_notice(
@@ -383,18 +557,34 @@ fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style:
         return;
     }
     if list {
+        // Keep as many full rows as fit, even below the normal chart height.
+        let views = if app_list {
+            &views[..views.len().min((height / px(11).max(1)).max(1) as usize)]
+        } else {
+            views
+        };
         let n = views.len() as i32;
         let row = ((bottom - body) / n).min(px(38));
         let origin = body + (bottom - body - row * n) / 2;
         for (i, v) in views.iter().enumerate() {
             let y = origin + row * i as i32;
             let value = live(v);
-            let content = readout(v.metric.unit, value);
+            let ranking = v.metric.ranking.as_ref().map(|_| app_rows(v));
+            let content = match ranking {
+                Some(Ok(rows)) => app_value(v.metric.unit, rows[0].value),
+                Some(Err(reason)) => reason.to_owned(),
+                None => readout(v.metric.unit, value),
+            };
             let color = ink(v, value, palette);
+            let label_font = if row < px(14) {
+                &fonts.detail[variant]
+            } else {
+                &fonts.legend[variant]
+            };
             if row >= px(19) && width >= px(170) {
                 fonts.numbers[0][variant].select(dc);
             } else {
-                fonts.legend[variant].select(dc);
+                label_font.select(dc);
             }
             let boundary = (right - text_width(dc, &content) - px(4)).max(left + width / 4);
             text(
@@ -405,12 +595,19 @@ fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style:
                 outline,
                 DT_RIGHT,
             );
-            fonts.legend[variant].select(dc);
-            let title = v
-                .metric
-                .address_label
-                .as_deref()
-                .map_or_else(|| name(v), str::to_owned);
+            label_font.select(dc);
+            let title = if let Some(Ok(rows)) = ranking {
+                format!(
+                    "{} · {}",
+                    v.alias.unwrap_or_else(|| compact_name(v.metric.name)),
+                    rows[0].name
+                )
+            } else {
+                v.metric
+                    .address_label
+                    .as_deref()
+                    .map_or_else(|| name(v), str::to_owned)
+            };
             text(
                 dc,
                 (left, y, boundary - px(2), y + row),
@@ -860,6 +1057,12 @@ fn current_label(view: &SeriesView<'_>, compact: bool, scale: Scale) -> String {
 
 fn compact_name(name: &str) -> &str {
     match name {
+        "RAM por app" => "RAM",
+        "VRAM por app" => "VRAM",
+        "CPU por app" => "CPU",
+        "GPU por app" => "GPU",
+        "Disco por app" => "Disco",
+        "Rede por app" => "Rede",
         "Limite de potência da GPU" => "Lim. potência GPU",
         "Limite térmico da GPU" => "Lim. térmico GPU",
         "Limite térmico da CPU (Windows)" => "Lim. térmico CPU",
@@ -1375,6 +1578,7 @@ mod tests {
             points: vec![point(at, Reading::Value(42.0))],
             requires_admin: false,
             interval: Duration::from_secs(1),
+            ranking: None,
             address_label: None,
             remote_ip: None,
             confirmed_at: None,
@@ -1410,6 +1614,16 @@ mod tests {
                 .layered_palette(),
             ] {
                 let render = |width, height, count| {
+                    fill(
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: px(320),
+                            bottom: px(90),
+                        },
+                        palette.background,
+                    );
                     paint(
                         dc,
                         RECT {
@@ -1472,6 +1686,7 @@ mod tests {
             points: vec![point(at, reading)],
             requires_admin: false,
             interval: Duration::from_secs(1),
+            ranking: None,
             address_label: None,
             remote_ip: None,
             confirmed_at: None,
@@ -1519,6 +1734,7 @@ mod tests {
                     right: left + 200,
                     bottom: top + 100,
                 };
+                fill(dc, rect, palette.background);
                 paint(
                     dc,
                     rect,
@@ -1545,6 +1761,140 @@ mod tests {
                 assert!(painted > 6, "{display:?}");
             }
         }
+    }
+
+    #[test]
+    fn app_rankings_fit_the_cell_and_do_not_display_expired_names() {
+        use super::super::{appearance::Theme, surface::Surface};
+        use crate::apps::{Entry, Ranking};
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        let at = Instant::now();
+        let mut surface = Surface::default();
+        let interval = Duration::from_secs(1);
+        let palette = Theme::Dark.palette();
+        let fonts = ChartFonts::new(96);
+        let dc = surface.target(std::ptr::null_mut(), 660, 300).unwrap();
+        let mut metric = MetricSnapshot {
+            name: "RAM por app",
+            unit: " MiB",
+            source: "Teste",
+            axis_max: 8192.0,
+            requires_admin: false,
+            points: vec![point(at, Reading::Value(4096.0))],
+            interval,
+            ranking: Some(Ranking::Ready(std::sync::Arc::from([
+                Entry {
+                    name: "Jogo.exe".into(),
+                    value: 4096.0,
+                },
+                Entry {
+                    name: "Aplicativo com nome muito longo.exe".into(),
+                    value: 1789.0,
+                },
+                Entry {
+                    name: "Editor.exe".into(),
+                    value: 231.8,
+                },
+            ]))),
+            address_label: None,
+            remote_ip: None,
+            confirmed_at: None,
+        };
+        let render = |metric: &MetricSnapshot, display, left, top, width, height, when| {
+            paint(
+                dc,
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                },
+                96,
+                &[(metric, rgb(72, 215, 185), None, None)],
+                when,
+                Duration::from_secs(30),
+                PaintStyle {
+                    display,
+                    fonts: &fonts,
+                    palette,
+                    axis_ceiling: None,
+                    notice: None,
+                },
+            );
+        };
+        // The dashboard has already painted the background. Check an untouched
+        // strip next to the right border, even when the next reading changes.
+        let marker = rgb(12, 21, 34);
+        fill(
+            dc,
+            RECT {
+                left: 215,
+                top: 2,
+                right: 218,
+                bottom: 98,
+            },
+            marker,
+        );
+        render(&metric, Display::Ranking, 0, 0, 220, 100, at);
+        assert_eq!(unsafe { GetPixel(dc, 217, 30) }, marker);
+        for top in [20, 48, 75] {
+            for (left, right) in [(5, 120), (140, 215)] {
+                assert!((top..top + 20).any(|y| {
+                    (left..right).any(|x| unsafe { GetPixel(dc, x, y) } != palette.background)
+                }));
+            }
+        }
+        assert_eq!(unsafe { GetPixel(dc, 220, 30) }, 0);
+        render(&metric, Display::Value, 220, 0, 220, 100, at);
+        render(&metric, Display::Ranking, 440, 0, 100, 100, at);
+        render(&metric, Display::Ranking, 540, 0, 120, 40, at);
+        render(&metric, Display::Ranking, 540, 40, 120, 60, at);
+        // A short cell still has room for two named, separately colored apps.
+        let colors = [rgb(72, 215, 185), rgb(255, 182, 103)];
+        paint(
+            dc,
+            RECT {
+                left: 0,
+                top: 200,
+                right: 220,
+                bottom: 232,
+            },
+            96,
+            &[
+                (&metric, colors[0], None, Some("RAM")),
+                (&metric, colors[1], None, Some("CPU")),
+            ],
+            at,
+            Duration::from_secs(30),
+            PaintStyle {
+                display: Display::List,
+                fonts: &fonts,
+                palette,
+                axis_ceiling: None,
+                notice: None,
+            },
+        );
+        for (i, color) in colors.into_iter().enumerate() {
+            let top = 200 + i as i32 * 16;
+            let has_ink = |a, b, ink| {
+                (top..top + 16).any(|y| (a..b).any(|x| unsafe { GetPixel(dc, x, y) } == ink))
+            };
+            assert!(has_ink(8, 110, palette.text), "missing app name in row {i}");
+            assert!(has_ink(125, 216, color), "missing value in row {i}");
+        }
+        let expired = at + interval * 3;
+        render(&metric, Display::Ranking, 0, 100, 220, 100, expired);
+        assert!(
+            (120..190)
+                .all(|y| (8..70).all(|x| unsafe { GetPixel(dc, x, y) } == palette.background))
+        );
+        metric.ranking = Some(Ranking::Ready(Default::default()));
+        render(&metric, Display::Ranking, 220, 100, 220, 100, at);
+        metric.ranking = Some(Ranking::Denied);
+        metric.requires_admin = true;
+        render(&metric, Display::Ranking, 440, 100, 220, 100, at);
+        assert_eq!(app_value(" MiB/s", 0.5), "512 KiB/s");
+        assert_eq!(app_value(" Mbps", 0.032), "32 kbps");
     }
 
     #[test]
@@ -1610,6 +1960,7 @@ mod tests {
         let metric = MetricSnapshot {
             confirmed_at: None,
             name: "Ping",
+            ranking: None,
             address_label: None,
             remote_ip: Some("2001:db8::10".parse().unwrap()),
             requires_admin: false,

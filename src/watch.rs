@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use crate::adlx;
+use crate::apps::{self, RESOURCES, Ranking};
 use crate::cli::{GpuIndex, WatchOptions};
 use crate::cpu_sensor::CpuSensor;
 use crate::frames::{self, FrameSampler, FrameTarget};
@@ -203,6 +204,17 @@ const CUSTOM_QUALITY: [Sensor; 2] = [
     ("custom-jitter", "Jitter ICMP", " ms", Axis::Fixed(10.0)),
     ("custom-loss", "Perda ICMP", "%", PERCENT_AXIS),
 ];
+const APP_SENSORS: [Sensor; RESOURCES.len()] = [
+    ("apps-ram", "RAM por app", " MiB", Axis::SharedMemory),
+    ("apps-vram", "VRAM por app", " MiB", Axis::Vram),
+    ("apps-cpu", "CPU por app", "%", PERCENT_AXIS),
+    ("apps-gpu", "GPU por app", "%", PERCENT_AXIS),
+    ("apps-disk", "Disco por app", " MiB/s", Axis::Fixed(1.0)),
+    ("apps-network", "Rede por app", " Mbps", Axis::Fixed(1.0)),
+];
+pub(crate) const APP_START: usize = CUSTOM_LOSS + 1;
+pub(crate) const APP_INDICES: std::ops::Range<usize> = APP_START..APP_START + APP_SENSORS.len();
+
 pub(crate) const STORAGE_SENSOR_COUNT: usize = 6;
 pub(crate) const STORAGE_SENSORS: [(&str, &str, &str); STORAGE_SENSOR_COUNT] = [
     ("storage-read", "Leitura", " MiB/s"),
@@ -362,6 +374,7 @@ pub(crate) fn sensor_catalog() -> impl Iterator<Item = (&'static str, &'static s
         .chain(NETWORK_SENSORS)
         .chain(GAME_QUALITY)
         .chain(CUSTOM_QUALITY)
+        .chain(APP_SENSORS)
         .map(|(key, _, unit, _)| (key, unit))
 }
 
@@ -378,6 +391,7 @@ pub(crate) struct MetricSnapshot {
     // sample. Only the legend may use this time, never the trace or statistics.
     pub(crate) confirmed_at: Option<Instant>,
     pub(crate) name: &'static str,
+    pub(crate) ranking: Option<Ranking>,
     pub(crate) address_label: Option<Arc<str>>,
     pub(crate) remote_ip: Option<IpAddr>,
     pub(crate) unit: &'static str,
@@ -476,6 +490,7 @@ struct WindowFeed {
     frame_target: Mutex<FrameTarget>,
     cpu_metrics: AtomicU8,
     diagnostics: AtomicU8,
+    apps: AtomicU8,
     game_latency_enabled: AtomicBool,
     custom_ping_targets: Mutex<Arc<[String]>>,
     network_settings: Mutex<NetworkSettings>,
@@ -554,6 +569,7 @@ impl Monitor {
             frame_target: Mutex::default(),
             cpu_metrics: AtomicU8::new(cpu_metrics.bits()),
             diagnostics: AtomicU8::new(0),
+            apps: AtomicU8::new(0),
             game_latency_enabled: AtomicBool::new(false),
             custom_ping_targets: Mutex::default(),
             network_settings: Mutex::default(),
@@ -579,7 +595,12 @@ impl Monitor {
         .fold(0, |mask, (bit, index)| {
             mask | (u8::from(active(index)) << bit)
         });
-        if self.feed.diagnostics.swap(mask, Ordering::Relaxed) != mask {
+        let apps = RESOURCES
+            .into_iter()
+            .filter(|r| active(APP_START + *r as usize))
+            .fold(0, |mask, r| mask | r.bit());
+        let changed = self.feed.apps.swap(apps, Ordering::Relaxed) != apps;
+        if self.feed.diagnostics.swap(mask, Ordering::Relaxed) != mask || changed {
             self.wake();
         }
     }
@@ -849,6 +870,7 @@ struct DashboardReadings {
     custom_ping: Option<CustomPingMonitor>,
     network: Option<NetworkMonitor>,
     storage: Option<StorageMonitor>,
+    apps: apps::Monitor,
 }
 
 struct StorageFrame {
@@ -1000,6 +1022,7 @@ pub(crate) fn storage_metric_template(index: usize) -> MetricSnapshot {
     MetricSnapshot {
         confirmed_at: None,
         name,
+        ranking: None,
         address_label: None,
         remote_ip: None,
         unit,
@@ -1789,6 +1812,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
     };
     let mut skipped_updates = 0;
     let mut snapshot_due = start;
+    let mut last_snapshot = start;
     let mut snapshot_pending = true;
 
     while !stopped.load(Ordering::Relaxed) && end.is_none_or(|end| Instant::now() < end) {
@@ -1887,6 +1911,13 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                     .map_or_else(|_| NetworkSettings::default(), |settings| *settings);
                 snapshot_pending |= network.collect(Instant::now(), settings);
             }
+            let app_mask = feed.apps.load(Ordering::Relaxed);
+            let idle = if app_mask == 0 || feed.requested.load(Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                last_snapshot.elapsed()
+            };
+            snapshot_pending |= dashboard.apps.poll_on_demand(app_mask, interval, idle);
             if let Some(storage) = &mut dashboard.storage {
                 let selection = feed
                     .storage_selection
@@ -2007,6 +2038,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                     .map(|mut published| published.replace(snapshot));
                 snapshot_pending = previous.is_none();
                 drop(previous);
+                last_snapshot = now;
                 snapshot_due = now + SNAPSHOT_INTERVAL;
                 if snapshot_pending {
                     feed.requested.store(true, Ordering::Relaxed);
@@ -2243,6 +2275,34 @@ fn build_snapshot(
         interval,
         axis_limits,
     );
+    append_metrics(
+        &mut metrics,
+        at,
+        None,
+        &APP_SENSORS,
+        "Apps / Windows",
+        interval,
+        axis_limits,
+    );
+    for (resource, metric) in RESOURCES.into_iter().zip(&mut metrics[APP_INDICES]) {
+        metric.interval = resource.interval(interval);
+        let Some(sample) = &dashboard.apps.latest[resource as usize] else {
+            metric.ranking = Some(Ranking::Pending);
+            continue;
+        };
+        let reading = match &sample.ranking {
+            Ranking::Ready(rows) => Reading::Value(rows.first().map_or(0.0, |row| row.value)),
+            Ranking::Pending => Reading::Pending,
+            Ranking::Unavailable | Ranking::Denied => Reading::Unavailable,
+        };
+        metric.requires_admin = matches!(sample.ranking, Ranking::Denied);
+        metric.ranking = Some(sample.ranking.clone());
+        metric.points.push(MetricPoint {
+            at: sample.at,
+            reading,
+            interval: metric.interval,
+        });
+    }
     Arc::new(Snapshot {
         custom_quality,
         at,
@@ -2397,6 +2457,7 @@ fn append_metrics<const N: usize>(
     metrics.extend(sensors.iter().map(|&(_, name, unit, axis)| MetricSnapshot {
         confirmed_at: None,
         name,
+        ranking: None,
         address_label: None,
         remote_ip: None,
         unit,
@@ -3209,6 +3270,51 @@ mod tests {
     }
 
     #[test]
+    fn rankings_are_live_only_and_keep_their_units_and_permissions_separate() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(100);
+        let monitor = Monitor::idle(Vec::new(), 100, CpuMetrics::default());
+        for resource in RESOURCES {
+            monitor.set_diagnostics(|id| id == APP_START + resource as usize);
+            assert_eq!(monitor.feed.apps.load(Ordering::Relaxed), resource.bit());
+            assert_eq!(monitor.feed.diagnostics.load(Ordering::Relaxed), 0);
+        }
+        let mut dashboard = DashboardReadings::default();
+        let system = Group::new(start, interval, interval);
+        for resource in RESOURCES {
+            let ranking = match resource {
+                apps::Resource::Disk => Ranking::Denied,
+                apps::Resource::Vram => Ranking::Unavailable,
+                _ => Ranking::Ready(Arc::from([apps::Entry {
+                    name: "Teste.exe".into(),
+                    value: 42.0,
+                }])),
+            };
+            dashboard.apps.latest[resource as usize] = Some(apps::Sample { at: start, ranking });
+        }
+        let snapshot = build_snapshot(start, "", &system, &[], &dashboard, &FALLBACK_AXES);
+        let apps = &snapshot.metrics[APP_INDICES];
+        let expected = [" MiB", " MiB", "%", "%", " MiB/s", " Mbps"];
+        for (i, metric) in apps.iter().enumerate() {
+            assert_eq!(metric.unit, expected[i]);
+            assert_eq!(
+                metric.interval,
+                if i >= 4 {
+                    Duration::from_secs(1)
+                } else {
+                    interval
+                }
+            );
+            assert_eq!(metric.requires_admin, i == 4);
+            assert_eq!(metric.points.len(), 1);
+            assert_eq!(
+                matches!(metric.points[0].reading, Reading::Value(42.0)),
+                !matches!(i, 1 | 4)
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_keeps_sensor_order_and_preserves_only_the_live_history() {
         let start = Instant::now();
         let now = start + HISTORY_WINDOW;
@@ -3252,7 +3358,7 @@ mod tests {
             &DashboardReadings::default(),
             &limits,
         );
-        assert_eq!(snapshot.metrics.len(), CUSTOM_LOSS + 1);
+        assert_eq!(snapshot.metrics.len(), APP_INDICES.end);
         assert_eq!(snapshot.frame_target, FrameTarget::Foreground);
         assert_eq!(
             snapshot.frame_status,

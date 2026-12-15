@@ -3,6 +3,8 @@ use std::process::ExitCode;
 #[cfg(windows)]
 mod adlx;
 #[cfg(windows)]
+mod apps;
+#[cfg(windows)]
 mod cli;
 #[cfg(windows)]
 mod cpu_sensor;
@@ -24,6 +26,8 @@ mod gpu_video;
 mod gui;
 #[cfg(windows)]
 mod instance;
+#[cfg(windows)]
+mod kernel_trace;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
@@ -53,20 +57,6 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "apply-update") {
         args.next();
         return report_result(update::run_worker(args));
-    }
-    if args.peek().is_some_and(|arg| arg == "open-about-link") {
-        args.next();
-        let page = args.next();
-        return if args.next().is_none()
-            && page
-                .as_deref()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|page| gui::open_public_page(std::ptr::null_mut(), page).is_ok())
-        {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
     }
     if args.peek().is_some_and(|arg| arg == "reopen-elevated") {
         args.next();

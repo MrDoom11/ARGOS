@@ -92,31 +92,13 @@ impl Sampler {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return Sample::default();
         }
-        let Some((count, bytes)) = read_items(self.counter, &mut self.buffer) else {
-            return Sample::default();
-        };
-        // A successful read writes count initialized items at the start of the buffer.
-        let items = unsafe {
-            slice::from_raw_parts(
-                self.buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-                count,
-            )
-        };
         self.engines.clear();
-        for item in items {
-            let Some(instance) = instance_name(&self.buffer, bytes, item.szName)
-                .and_then(|name| Instance::parse(name.as_str(), self.luid))
-            else {
-                continue;
-            };
-            let percent = matches!(
-                item.FmtValue.CStatus,
-                PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
-            )
-            // The PDH_FMT_DOUBLE format selects this union member.
-            .then(|| unsafe { item.FmtValue.Anonymous.doubleValue })
-            .filter(|value| value.is_finite() && *value >= 0.0);
-            self.engines.record(instance, percent);
+        if !visit_values(self.counter, &mut self.buffer, |name, value| {
+            if let Some(instance) = Instance::parse(name, self.luid) {
+                self.engines.record(instance, value);
+            }
+        }) {
+            return Sample::default();
         }
         self.engines.sample(&mut self.support)
     }
@@ -127,6 +109,35 @@ impl Drop for Sampler {
         // Closing the query also releases its counter.
         unsafe { PdhCloseQuery(self.query) };
     }
+}
+
+// GPU performance counter names are ASCII. Read in place and reuse the aligned buffer.
+pub(crate) fn visit_values(
+    counter: PDH_HCOUNTER,
+    buffer: &mut Vec<u64>,
+    mut visit: impl FnMut(&str, Option<f64>),
+) -> bool {
+    let Some((count, bytes)) = read_items(counter, buffer) else {
+        return false;
+    };
+    // A successful read writes count initialized items at the start of the buffer.
+    let items = unsafe {
+        slice::from_raw_parts(buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), count)
+    };
+    for item in items {
+        let Some(name) = instance_name(buffer, bytes, item.szName) else {
+            continue;
+        };
+        let value = matches!(
+            item.FmtValue.CStatus,
+            PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+        )
+        // The PDH_FMT_DOUBLE format selects this union member.
+        .then(|| unsafe { item.FmtValue.Anonymous.doubleValue })
+        .filter(|value| value.is_finite() && *value >= 0.0);
+        visit(name.as_str(), value);
+    }
+    true
 }
 
 fn read_items(counter: PDH_HCOUNTER, buffer: &mut Vec<u64>) -> Option<(usize, usize)> {

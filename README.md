@@ -29,6 +29,7 @@ O ARGOS é um aplicativo nativo escrito em Rust. Ele obtém as leituras diretame
 | --- | --- |
 | **Processador** | Uso total, processador lógico mais ocupado, temperatura, potência média do pacote e limitação térmica informada pelo Windows. |
 | **Memória** | RAM usada e disponível. |
+| **Apps** | Até três aplicativos por recurso, com rankings independentes de RAM, VRAM, CPU, GPU, disco e rede. |
 | **Sistema** | Eventos de hardware do WHEA-Logger registrados desde a ativação do contador. |
 | **Placa de vídeo** | Uso, temperatura, potência da placa, clocks, VRAM e atividade dos motores de vídeo conforme o modelo e o driver. Nas NVIDIA compatíveis, também há limites de potência e temperatura e tráfego PCIe RX e TX. É possível acompanhar NVIDIA e Radeon ao mesmo tempo. |
 | **Contadores NVIDIA GPM** | Atividade dos SMs, ocupação de warps, atividade Tensor e FP32 e uso da largura de banda da VRAM nas GPUs que expõem esses contadores. |
@@ -65,6 +66,8 @@ Para abrir o painel ao entrar na conta do Windows, use **Preferências → Inici
 
 O ARGOS consulta novas versões estáveis ao abrir. Para consultar manualmente, clique com o botão direito no painel e abra **Preferências → Atualizações → Buscar por atualizações**. Após a verificação do download, volte a **Atualizações** e escolha **Atualizar e reiniciar** ou **Atualizar ao fechar**. O agendamento vale para a sessão atual. As novidades aparecem na primeira abertura após a atualização.
 
+Se o painel estiver aberto como administrador da mesma conta do Windows, mantenha **Sempre abrir como administrador** como preferir. O painel aguarda o atualizador confirmar a abertura com permissões normais antes de fechar para reiniciar. Ao reabrir, o ARGOS volta a seguir a preferência de elevação.
+
 <details>
 <summary>Verificação de atualizações e escolha da versão</summary>
 
@@ -85,7 +88,7 @@ Na primeira abertura, o guia rápido apresenta os controles. Se houver um segund
 | Localizar um sensor ou ajuste | Use **Ctrl+K** no menu rápido. A busca reconhece o nome original e o nome personalizado. Arraste o menu pelo cabeçalho para ver a grade enquanto edita. |
 | Escolher sensores e renomeá-los | Abra **Sensores** (`F2`) e selecione uma categoria. Em **Ativos**, as leituras aparecem agrupadas por célula. Clique no lápis para editar o nome. |
 | Ajustar a grade | Use **Grade** (`F4`) e clique no canto inferior direito da área desejada. O limite é de 10 × 10, até 100 posições. |
-| Escolher um mostrador | Clique em uma célula para mudar o formato. Use gráfico, valor, barra ou lista, conforme a leitura. Mescle curvas da mesma unidade ou agrupe até três leituras em uma lista. |
+| Escolher um mostrador | Clique em uma célula para mudar o formato. Use gráfico, valor, barra, ranking ou lista, conforme a leitura. Mescle curvas da mesma unidade ou agrupe até três leituras em uma lista. |
 | Reorganizar o painel | Ative **Editar grade** para arrastar as células mesmo com opacidade de 0%. Clique em **Concluir** para voltar ao comportamento anterior. Escolher um sensor ativo em uma célula vazia move o mostrador inteiro. |
 | Desfazer ou refazer | Com o painel em foco, use **Ctrl+Z** ou **Ctrl+Y**. O histórico guarda até 32 alterações na sessão. O ARGOS salva a configuração ao fechar e descarta o histórico de edição. |
 | Mover ou redimensionar a janela | Abra **Janela → Mover janela** e arraste o painel. Arraste as bordas para redimensionar. No modo normal, é possível encaixar a janela com o FancyZones do PowerToys. |
@@ -102,6 +105,27 @@ Em **Janela**, escolha o monitor e ative o modo dropdown. O painel fica recolhid
 ## Métricas e permissões
 
 Os gráficos mostram o valor atual e o mínimo, máximo e média das amostras válidas no período escolhido. Leituras ausentes deixam lacunas. **N/D** indica indisponibilidade e um **0** registrado representa uma leitura válida.
+
+### Aplicativos com maior consumo
+
+Em **Sensores (F2) → Apps**, ative cada recurso que quiser acompanhar. O modo **Ranking** mostra até três executáveis em ordem de consumo, conforme o espaço da célula. Em **Valor** ou numa lista com outros sensores, aparece o primeiro colocado de cada recurso. Os nomes de processos ficam em memória apenas durante o uso. A grade salva a escolha do sensor, a cor e o apelido.
+
+O ARGOS soma processos com o mesmo nome de executável, incluindo instâncias de pastas diferentes. Cada recurso tem sua própria classificação. Um navegador pode liderar em RAM enquanto um jogo ocupa o primeiro lugar em GPU.
+
+| Sensor | Medida da amostra atual |
+| --- | --- |
+| RAM | Memória física privada residente, em MiB ou GiB. |
+| VRAM | Memória dedicada atribuída aos processos pelo Windows, somada entre placas, em MiB ou GiB. |
+| CPU | Tempo de processamento desde a leitura anterior, em porcentagem da capacidade total dos processadores lógicos. |
+| GPU | Uso percentual do motor mais ocupado pelo app. Processos do mesmo app são somados por motor e por placa antes de escolher o maior valor. |
+| Disco | Leitura e escrita físicas somadas em todos os discos, em KiB/s ou MiB/s, atribuídas pela thread que pediu a operação. |
+| Rede | Envio e recebimento TCP e UDP em todas as interfaces, em kbps ou Mbps, excluindo endereços de loopback. |
+
+Os rankings não mantêm histórico. Após três segundos sem pedidos de atualização do painel, a coleta por aplicativo pausa. Ela recomeça ao exibir o painel, sem interromper os históricos dos outros sensores.
+
+RAM, VRAM, CPU e GPU seguem o intervalo de **Coleta**. Os primeiros cálculos de CPU e GPU precisam de duas amostras. GPU e VRAM dependem dos contadores do driver no Windows. Disco e rede usam os eventos de kernel do Windows (ETW) em janelas de aproximadamente 1 s e podem exigir elevação. Se o painel solicitar, abra o ARGOS como administrador. Eventos de processos e threads que já terminaram podem ficar fora da contagem.
+
+**Sem atividade** indica que nenhum consumo positivo foi atribuído na janela. **N/D** indica leitura indisponível. Ao desativar todos os sensores de Apps, a coleta por aplicativo é interrompida.
 
 ### Temperatura e potência da CPU
 

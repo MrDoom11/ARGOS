@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    ShellExecuteExW, ShellExecuteW,
+    ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
@@ -104,7 +104,7 @@ const ABOUT_RELEASES: usize = 337;
 const ABOUT_GUIDE: usize = 338;
 const ABOUT_TWITCH: usize = 339;
 const START_WITH_WINDOWS: usize = 340;
-const ABOUT_GUIDE_URL: &str = "https://github.com/MrDoom11/ARGOS#janela-de-monitoramento";
+const ABOUT_GUIDE_URL: &str = "https://github.com/MrDoom11/ARGOS#guia-do-painel";
 const ABOUT_TWITCH_URL: &str = "https://www.twitch.tv/mr_doom11";
 const UPDATE_CHECK: usize = 341;
 const UPDATE_RESTART: usize = 342;
@@ -1771,74 +1771,56 @@ fn choose_dropdown_hotkey(hwnd: HWND, state: &RefCell<Window>) {
     }
 }
 
+fn about_url(choice: usize) -> Option<&'static str> {
+    match choice {
+        ABOUT_RELEASES => Some(update::RELEASES_URL),
+        ABOUT_GUIDE => Some(ABOUT_GUIDE_URL),
+        ABOUT_TWITCH => Some(ABOUT_TWITCH_URL),
+        _ => None,
+    }
+}
+
 fn open_about_link(hwnd: HWND, state: &RefCell<Window>, choice: usize) {
-    let page = match choice {
-        ABOUT_RELEASES => "releases",
-        ABOUT_GUIDE => "guide",
-        ABOUT_TWITCH => "twitch",
-        _ => return,
-    };
-    let result = if state.borrow().elevated {
-        std::env::current_exe().and_then(|exe| {
-            let mut command = std::process::Command::new(exe);
-            command.args(["open-about-link", page]);
-            crate::desktop_child::spawn(&mut command).map(|_| ())
-        })
-    } else {
-        open_public_page(hwnd, page)
-    };
+    let Some(url) = about_url(choice) else { return };
+    let result = crate::desktop_child::open_link(url, |link| open_in_browser(hwnd, link));
     if let Err(error) = result {
         show_notice(
             hwnd,
             state,
             "Sobre o ARGOS",
-            &format!("Não foi possível abrir o link no navegador. {error}"),
+            &format!(
+                "Não foi possível abrir o navegador padrão. {error}\n\nVocê pode copiar o endereço abaixo e colá-lo no navegador.\n\n{url}"
+            ),
         );
     }
 }
 
-pub(crate) fn open_public_page(hwnd: HWND, page: &str) -> io::Result<()> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if instance::process_is_elevated(unsafe { GetCurrentProcess() }) != Some(false) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "O navegador precisa ser aberto com as permissões normais da conta.",
-        ));
-    }
-    let url = match page {
-        "releases" => update::RELEASES_URL,
-        "guide" => ABOUT_GUIDE_URL,
-        "twitch" => ABOUT_TWITCH_URL,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Link desconhecido.",
-            ));
-        }
-    };
+fn open_in_browser(hwnd: HWND, url: &str) -> io::Result<()> {
     let url = wide(url);
-    let result = unsafe {
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd,
+        lpVerb: w!("open"),
+        lpFile: url.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    unsafe {
         let initialized = CoInitializeEx(
             null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         ) >= 0;
-        let result = ShellExecuteW(
-            hwnd,
-            w!("open"),
-            url.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
+        let result = if ShellExecuteExW(&mut execute) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
         if initialized {
             CoUninitialize();
         }
         result
-    };
-    if result as isize <= 32 {
-        return Err(io::Error::from_raw_os_error(result as i32));
     }
-    Ok(())
 }
 
 fn toggle_autostart(hwnd: HWND, state: &RefCell<Window>) {
@@ -2896,6 +2878,9 @@ impl Window {
         menu.group_icon("Armazenamento", Icon::Storage, |items| {
             self.storage_menu(items)
         });
+        menu.group_icon("Apps", Icon::Application, |items| {
+            self.sensor_items(items, crate::watch::APP_INDICES)
+        });
         self.sensor_items(menu, [WHEA_INDEX]);
         menu.separator();
 
@@ -2914,6 +2899,14 @@ impl Window {
             let checked = self.board.contains(index);
             menu.item(SENSOR_FIRST + index, metric.name, checked);
             let status = match index {
+                _ if checked && metric.ranking.is_some() && metric.requires_admin => {
+                    Some(CHART_ADMIN_NOTICE)
+                }
+                _ if checked
+                    && matches!(metric.ranking, Some(crate::apps::Ranking::Unavailable)) =>
+                {
+                    Some("Leitura por aplicativo indisponível")
+                }
                 CPU_TEMPERATURE_INDEX => snapshot.cpu_temperature_status.as_deref(),
                 CPU_POWER_INDEX => snapshot.cpu_power_status.as_deref(),
                 GAME_LATENCY_INDEX if checked => snapshot.game_latency_status.as_deref(),
@@ -3336,7 +3329,15 @@ impl Window {
             return;
         }
         let dc = self.buffer.target(front, width(bounds), height(bounds));
-        self.draw_scene(dc, bounds, self.board.appearance.theme.palette());
+        let palette = self.board.appearance.theme.palette();
+        let background = unsafe { CreateSolidBrush(palette.background) };
+        if !background.is_null() {
+            unsafe {
+                FillRect(dc, &bounds, background);
+                DeleteObject(background);
+            }
+        }
+        self.draw_scene(dc, bounds, palette);
         if dc != front {
             unsafe {
                 BitBlt(
@@ -3418,7 +3419,7 @@ impl Window {
         } else {
             None
         };
-        palette.background = background.marker;
+        surface.clear(background);
         palette.plot = plot.marker;
         self.draw_scene(dc, bounds, palette);
         let opaque = self.paint_scrollbar(dc);
@@ -3452,13 +3453,6 @@ impl Window {
     }
 
     fn draw_scene(&self, dc: HDC, bounds: RECT, palette: Palette) {
-        let background = unsafe { CreateSolidBrush(palette.background) };
-        if !background.is_null() {
-            unsafe {
-                FillRect(dc, &bounds, background);
-                DeleteObject(background);
-            }
-        }
         let layout = self.layout(bounds);
         let now = Instant::now();
         if let Some(snapshot) = &self.snapshot

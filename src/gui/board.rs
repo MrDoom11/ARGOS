@@ -202,16 +202,18 @@ pub(super) enum Display {
     State,
     Counter,
     List,
+    Ranking,
 }
 
 impl Display {
-    pub(super) const MODES: [(Self, &'static str); 6] = [
+    pub(super) const MODES: [(Self, &'static str); 7] = [
         (Self::Graph, "Gráfico"),
         (Self::Value, "Valor"),
         (Self::Bar, "Barra"),
         (Self::State, "Estado"),
         (Self::Counter, "Contador"),
         (Self::List, "Lista"),
+        (Self::Ranking, "Ranking"),
     ];
 }
 
@@ -654,7 +656,9 @@ impl Board {
     }
 
     fn default_display(&self, slot: usize) -> Display {
-        if slot == WHEA_INDEX {
+        if crate::watch::APP_INDICES.contains(&slot) {
+            Display::Ranking
+        } else if slot == WHEA_INDEX {
             Display::Counter
         } else if self.sensor_unit(slot) == Some("") {
             Display::State
@@ -686,6 +690,9 @@ impl Board {
             };
         }
         let default = self.default_display(first);
+        if default == Display::Ranking {
+            return matches!(view, Display::Ranking | Display::Value);
+        }
         if default != Display::Graph {
             return view == default;
         }
@@ -1207,6 +1214,29 @@ pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_rankings_survive_save_group_and_split_without_becoming_curves() {
+        use crate::watch::APP_INDICES;
+        let mut board = Board::new(APP_INDICES);
+        for i in 0..6 {
+            assert_eq!(board.display(i), Display::Ranking);
+            assert!(!board.supports(i, Display::Graph));
+            assert!(!board.supports(i, Display::Bar));
+        }
+        assert!(board.set_alias(APP_INDICES.start, "Mais RAM"));
+        assert!(board.set_display(0, Display::Value));
+        assert!(board.set_color(APP_INDICES.start, Some(0x123456)));
+        assert!(!board.can_merge(2, 3));
+        assert!(board.group(5, 4));
+        let mut restored = Board::decode(&board.encode()).unwrap();
+        assert_eq!(restored, board);
+        assert_eq!(restored.display(4), Display::List);
+        assert!(restored.split(4));
+        assert_eq!(restored.display(4), Display::Ranking);
+        assert_eq!(restored.display(5), Display::Ranking);
+        assert_eq!(restored.display(0), Display::Value);
+    }
 
     #[test]
     fn ten_by_ten_round_trips_the_last_cell_and_hidden_sensor_names() {

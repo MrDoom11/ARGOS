@@ -1,0 +1,9 @@
+• Em Sensores (F2) → Apps, acompanhe os três aplicativos que mais usam RAM, VRAM, CPU, GPU, disco ou rede. Escolha cada recurso separadamente. Processos com o mesmo nome de executável são somados.
+
+• Use Lista para ver os aplicativos que cabem na célula ou Valor para ver apenas o primeiro. As listas respeitam a opacidade do painel e aproveitam melhor o espaço das células baixas.
+
+• Disco e rede somam as transferências nos dois sentidos em janelas de cerca de um segundo. O Windows pode exigir permissão de administrador para essas leituras.
+
+• Com o painel oculto por três segundos, a coleta por aplicativo pausa. Ao reabrir o painel, os rankings voltam a usar amostras novas. O histórico dos outros sensores continua ativo.
+
+• O atualizador e os três links em Ajuda e sobre passam a usar as permissões normais da sua conta do Windows mesmo com o ARGOS aberto como administrador.

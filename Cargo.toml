@@ -1,6 +1,6 @@
 [package]
 name = "argos"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Sonda de telemetria de hardware para Windows"
 license = "MIT"
@@ -16,7 +16,14 @@ ring = "0.17.14"
 semver = "1.0.28"
 serde_json = "1.0.154"
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+windows = { version = "0.62.2", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

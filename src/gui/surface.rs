@@ -19,6 +19,11 @@ pub(super) struct Background {
 }
 
 impl Background {
+    fn dib_marker(self) -> u32 {
+        // COLORREF packs red first, while the little-endian DIB stores blue first.
+        ((self.marker & 0xff) << 16) | (self.marker & 0xff00) | ((self.marker >> 16) & 0xff)
+    }
+
     pub(super) fn new(
         color: COLORREF,
         opacity: u8,
@@ -73,16 +78,20 @@ impl Surface {
         Some(dc)
     }
 
+    pub(super) fn clear(&mut self, background: Background) {
+        if let Some(dib) = &mut self.dib {
+            dib.pixels_mut().fill(background.dib_marker());
+        }
+    }
+
     pub(super) fn finish<const N: usize>(
         &mut self,
         backgrounds: [Background; N],
         opaque: Option<RECT>,
     ) {
         if let Some(dib) = &mut self.dib {
-            // GDI batches writes to DIB sections. Synchronize before accessing the pixel memory.
-            unsafe { GdiFlush() };
-            let pixels = unsafe { slice::from_raw_parts_mut(dib.bits.as_ptr(), dib.len) };
-            finish_pixels(pixels, backgrounds, dib.size, opaque);
+            let size = dib.size;
+            finish_pixels(dib.pixels_mut(), backgrounds, size, opaque);
         }
     }
 
@@ -137,6 +146,12 @@ struct Dib {
 }
 
 impl Dib {
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        // GDI batches writes to DIB sections. Synchronize before accessing the pixel memory.
+        unsafe { GdiFlush() };
+        unsafe { slice::from_raw_parts_mut(self.bits.as_ptr(), self.len) }
+    }
+
     fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
@@ -213,8 +228,7 @@ fn finish_pixels<const N: usize>(
     let backgrounds = backgrounds.map(|bg| {
         let alpha = u32::from(bg.opacity);
         let channel = |shift: u32| (((bg.color >> shift) & 0xff) * alpha + 127) / 255;
-        // COLORREF packs red first, while the little-endian DIB stores blue first.
-        let marker = ((bg.marker & 0xff) << 16) | (bg.marker & 0xff00) | ((bg.marker >> 16) & 0xff);
+        let marker = bg.dib_marker();
         let color = (alpha << 24) | (channel(0) << 16) | (channel(8) << 8) | channel(16);
         (marker, color)
     });
@@ -259,6 +273,96 @@ fn finish_pixels<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_cells_preserve_the_dashboard_alpha_including_grouped_lists() {
+        use crate::apps::{Entry, Ranking};
+        use crate::gui::{
+            Board, Display, MetricPoint, Monitor, Reading, Source, Theme, Window, area,
+            dropdown_mode::native_tests::test_snapshot,
+        };
+        use crate::watch::{APP_INDICES, APP_START};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let mut board = Board::new([]);
+        board.columns = 6;
+        board.rows = 4;
+        board.panels.resize(24, vec![]);
+        board.panels[0] = vec![APP_START + 1];
+        board.panels[1] = vec![APP_START + 3];
+        board.panels[2] = vec![APP_START + 4];
+        board.panels[3] = vec![APP_START + 5];
+        board.panels[23] = vec![APP_START + 2, APP_START];
+        assert!(board.set_display(1, Display::Value));
+        assert!(board.set_display(23, Display::List));
+        let monitor = Monitor::idle(Vec::new(), 200, board.cpu_metrics());
+        let mut app = Window::new(monitor, board, 96, Source::PortableExact);
+        let mut snapshot = test_snapshot();
+        for (id, (name, unit)) in APP_INDICES.zip([
+            ("RAM por app", " MiB"),
+            ("VRAM por app", " MiB"),
+            ("CPU por app", "%"),
+            ("GPU por app", "%"),
+            ("Disco por app", " MiB/s"),
+            ("Rede por app", " Mbps"),
+        ]) {
+            let metric = &mut snapshot.metrics[id];
+            metric.name = name;
+            metric.unit = unit;
+            metric.points.push(MetricPoint {
+                at: snapshot.at,
+                reading: Reading::Value(32.0),
+                interval: Duration::from_secs(1),
+            });
+            metric.ranking = Some(match id - APP_START {
+                4 => Ranking::Denied,
+                5 => Ranking::Unavailable,
+                _ => Ranking::Ready(Arc::from([
+                    Entry {
+                        name: "PathOfExileSteam.exe".into(),
+                        value: 32.0,
+                    },
+                    Entry {
+                        name: "Browser.exe".into(),
+                        value: 14.0,
+                    },
+                ])),
+            });
+            metric.requires_admin = id == APP_START + 4;
+        }
+        app.update_snapshot(Some(Arc::new(snapshot)));
+        let bounds = area(0, 0, 1918, 271);
+        let mut surface = Surface::default();
+        for theme in [Theme::Dark, Theme::Light] {
+            for opacity in [0, 30, 70] {
+                app.board.appearance.theme = theme;
+                app.board.appearance.opacity = opacity;
+                assert!(app.render_surface(&mut surface, null_mut(), bounds));
+                let dib = surface.dib.as_mut().unwrap();
+                let stride = dib.size.0;
+                let pixels = dib.pixels_mut();
+                let alpha = (u32::from(opacity) * 255 + 50) / 100;
+                for slot in [23, 0, 1, 2, 3] {
+                    let rect = app.layout(bounds).card(slot);
+                    let mut bg = 0;
+                    let mut ink = 0;
+                    let mut n = 0;
+                    for y in rect.top + 2..rect.bottom - 2 {
+                        for x in rect.left + 2..rect.right - 2 {
+                            let value = pixels[(y * stride + x) as usize] >> 24;
+                            bg += i32::from(value == alpha);
+                            ink += i32::from(value == 255);
+                            n += 1;
+                        }
+                    }
+                    assert!(
+                        bg * 100 > n * 70 && ink > 25,
+                        "{theme:?} opacity={opacity}, slot={slot}, bg={bg}/{n} ink={ink}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn selects_nearby_markers_outside_the_foreground_palette() {

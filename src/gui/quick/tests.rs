@@ -17,6 +17,39 @@ fn sample() -> Window {
 }
 
 #[test]
+fn apps_category_includes_exactly_six_independent_sensors() {
+    let mut app = sample();
+    let model = Model::new(Page::Sensors, 8);
+    let layout = model.build(&app, null_mut());
+    let ids = layout
+        .items
+        .iter()
+        .filter_map(|item| match item.action {
+            Action::Add(id) => Some(id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, crate::watch::APP_INDICES.collect::<Vec<_>>());
+    let mut search = Model::new(Page::Search, 0);
+    search.filter = "apps".to_owned();
+    let results = search.build(&app, null_mut());
+    assert!(ids.iter().all(|&id| {
+        results
+            .items
+            .iter()
+            .any(|item| item.action == Action::Add(id))
+    }));
+    for id in ids {
+        assert!(app.apply_selection(SENSOR_FIRST + id, None));
+        assert!(app.board.contains(id));
+    }
+    assert!(app.apply_selection(SENSOR_FIRST + crate::watch::APP_START, None));
+    for id in crate::watch::APP_INDICES {
+        assert_eq!(app.board.contains(id), id != crate::watch::APP_START);
+    }
+}
+
+#[test]
 fn grid_and_position_commands_cover_the_last_slot_without_overlap() {
     let mut app = sample();
     let mut model = Model::new(Page::Grid, 0);
@@ -285,6 +318,43 @@ fn active_groups_follow_grid_slots_and_collapse_without_editing_the_board() {
 }
 
 #[test]
+fn about_menu_routes_only_the_three_public_links() {
+    let mut app = sample();
+    for elevated in [true, false] {
+        app.elevated = elevated;
+        let layout = Model::new(Page::About, 0).build(&app, null_mut());
+        let links: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|item| item.body)
+            .filter_map(|item| {
+                let Action::Cmd(id) = item.action else {
+                    return None;
+                };
+                assert!(item.enabled() && finish(item.action));
+                Some((item.text.as_str(), about_url(id).unwrap()))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (
+                    "Guia do painel",
+                    "https://github.com/MrDoom11/ARGOS#guia-do-painel"
+                ),
+                (
+                    "Versões no GitHub",
+                    "https://github.com/MrDoom11/ARGOS/releases"
+                ),
+                ("Canal na Twitch", "https://www.twitch.tv/mr_doom11"),
+            ]
+        );
+    }
+    assert!(about_url(START_WITH_WINDOWS).is_none());
+    assert!(about_url(usize::MAX).is_none());
+}
+
+#[test]
 fn interactive_rows_and_sensor_tabs_have_icons() {
     let app = sample();
     let mut model = Model::new(Page::Root, 0);
@@ -306,7 +376,7 @@ fn interactive_rows_and_sensor_tabs_have_icons() {
         Page::Search,
     ] {
         model.page = page;
-        for category in 0..if page == Page::Sensors { 8 } else { 1 } {
+        for category in 0..if page == Page::Sensors { 9 } else { 1 } {
             model.category = category;
             let layout = model.build(&app, null_mut());
             for it in &layout.items {

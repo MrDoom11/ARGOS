@@ -13,9 +13,14 @@ use std::time::{Duration, Instant};
 
 use crate::frames::{ProcessTarget, process_name};
 
-use self::etw::Trace;
 use self::icmp::IcmpRtt;
 use self::tcp::TcpRtt;
+use crate::kernel_trace::{Event, Trace};
+
+pub(crate) fn transfer(event: &Event<'_>) -> Option<(u32, u32)> {
+    let (packet, bytes) = etw::network_event(event)?;
+    (!packet.remote.ip().to_canonical().is_loopback()).then_some((packet.pid, bytes))
+}
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
 const TRACE_RETRY: Duration = Duration::from_secs(5);
@@ -446,7 +451,7 @@ impl Worker {
 
         let discovery = Arc::clone(&self.discovery);
         let started = self.started;
-        match Trace::start(move |packet| {
+        match etw::start(move |packet| {
             if let Ok(mut discovery) = discovery.try_lock() {
                 discovery.record(started.elapsed().as_secs(), packet);
             }
