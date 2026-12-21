@@ -1,0 +1,7 @@
+• Em Grade (F4) → Presets, escolha entre sete perfis. Confira a prévia antes de aplicar. A confirmação substitui todas as páginas por uma grade editável. Ctrl+Z recupera a grade anterior na mesma sessão e Ctrl+Y refaz a troca.
+
+• Os presets priorizam gráficos, inclusive para FPS e 1% Low. A troca preserva nomes, cores, intervalo de coleta, período do histórico e preferências da janela.
+
+• Escolha do desenvolvedor reúne até 40 sensores em uma grade 6 × 4. Compara CPU e GPU, memória, vídeo, PCIe, discos e rede em gráficos mesclados. A última linha inclui erros WHEA, limites de hardware e os aplicativos que mais usam CPU e RAM.
+
+• Em Janela → Sempre no topo, mantenha o painel acima das janelas comuns. O ARGOS lembra da opção ao reabrir e ao sair do modo dropdown. No dropdown, Fixar aberto continua controlando o recolhimento.

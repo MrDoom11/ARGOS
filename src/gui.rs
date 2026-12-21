@@ -64,6 +64,7 @@ mod input_strip;
 mod menu;
 mod menu_style;
 mod ping_targets;
+mod presets;
 mod quick;
 mod rename;
 mod scrollbar;
@@ -78,6 +79,7 @@ use crate::watch::{
 use appearance::{Palette, Theme};
 use board::{Board, Display, MAX_COLUMNS, MAX_ROWS, MAX_SLOTS};
 use menu::{Icon, Menu};
+use presets::{PRESETS, Preset};
 use surface::{Background, Surface};
 
 const ARGOS_ICON: *const u16 = std::ptr::without_provenance(1);
@@ -89,6 +91,7 @@ const RESET_SENSORS: usize = 205;
 const UNDO: usize = 207;
 const REDO: usize = 208;
 const RECOVER_LAYOUT: usize = 209;
+const PRESET_FIRST: usize = 210;
 const COLUMNS_FIRST: usize = 301;
 const ROWS_FIRST: usize = 311;
 const SPLIT_PANEL: usize = 321;
@@ -96,6 +99,7 @@ const DISPLAY_FIRST: usize = 390;
 const GROUP_FIRST: usize = 19900;
 const RESET_COLORS: usize = 322;
 const MOVE_WINDOW: usize = 331;
+const ALWAYS_ON_TOP: usize = 332;
 const MINIMIZE_WINDOW: usize = 333;
 const MAXIMIZE_WINDOW: usize = 334;
 const CLOSE_WINDOW: usize = 335;
@@ -156,6 +160,7 @@ const FRAME_TARGET_FOREGROUND: usize = RENAME_FIRST + (MERGE_FIRST - SENSOR_FIRS
 const FRAME_TARGET_OFF: usize = FRAME_TARGET_FOREGROUND + 1;
 const FRAME_TARGET_FIRST: usize = FRAME_TARGET_OFF + 1;
 const _: () = {
+    assert!(PRESET_FIRST + PRESETS.len() <= COLUMNS_FIRST);
     assert!(PAGE_FIRST + MAX_SLOTS <= DROPDOWN_MONITOR_FIRST);
     assert!(COLUMNS_FIRST + MAX_COLUMNS <= ROWS_FIRST && ROWS_FIRST + MAX_ROWS <= SPLIT_PANEL);
     assert!(MERGE_FIRST + MAX_SLOTS <= COLOR_FIRST && GROUP_FIRST + MAX_SLOTS <= MOVE_PANEL_FIRST);
@@ -197,6 +202,7 @@ pub(crate) fn run(
     let startup_notice = startup::prepare(panel_instance.previous_version(), restored);
     let board = saved_board.unwrap_or_else(|| Board::new(board::INITIAL_SENSORS));
     let saved_bounds = board.window_bounds;
+    let always_on_top = board.always_on_top;
     let refresh_ms = board.refresh_ms;
     let selections = gpu.map_or_else(
         || {
@@ -239,7 +245,7 @@ pub(crate) fn run(
     // SAFETY: o estado em Box permanece no mesmo endereço até a destruição de hwnd.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | if always_on_top { WS_EX_TOPMOST } else { 0 },
             WINDOW_CLASS,
             WINDOW_TITLE,
             WS_POPUP
@@ -1244,7 +1250,13 @@ fn show_options(hwnd: HWND, state: &RefCell<Window>, screen: POINT, section: Men
 fn keep_menu_open(choice: usize) -> bool {
     matches!(
         choice,
-        RESET_SENSORS | RESET_COLORS | GPU_AUTO | NETWORK_AUTO | THEME_DARK | THEME_LIGHT
+        RESET_SENSORS
+            | RESET_COLORS
+            | GPU_AUTO
+            | NETWORK_AUTO
+            | THEME_DARK
+            | THEME_LIGHT
+            | ALWAYS_ON_TOP
     ) || (OPACITY_FIRST..=OPACITY_FIRST + 100).contains(&choice)
         || (GPU_FIRST..GPU_FIRST + GPU_LIMIT).contains(&choice)
         || (NETWORK_FIRST..NETWORK_FIRST + NETWORK_LIMIT).contains(&choice)
@@ -1986,6 +1998,26 @@ fn edit_board(hwnd: HWND, state: &RefCell<Window>, edit: impl FnOnce(&mut Window
     apply_board_change(hwnd, state, |app| app.record_edit(edit));
 }
 
+fn set_normal_z_order(hwnd: HWND, always_on_top: bool, flags: SET_WINDOW_POS_FLAGS) {
+    // The quick menu owns its own topmost position. Without SWP_NOOWNERZORDER
+    // Windows can report success yet leave the panel in the normal band.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            if always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOOWNERZORDER | flags,
+        );
+    }
+}
+
 fn apply_board_change(
     hwnd: HWND,
     state: &RefCell<Window>,
@@ -1996,6 +2028,7 @@ fn apply_board_change(
     };
     let old_interval = app.board.refresh_ms;
     let old_appearance = app.board.appearance;
+    let old_topmost = app.board.always_on_top;
     let old_dropdown = app.board.dropdown.clone();
     if !change(&mut app) {
         return;
@@ -2019,6 +2052,7 @@ fn apply_board_change(
         .set_storage_selection(app.board.storage_selection());
     app.save_failed = app.board.save().is_err();
     let appearance_changed = app.board.appearance != old_appearance;
+    let topmost = app.board.always_on_top;
     let dropdown_changed = app.board.dropdown != old_dropdown;
     let hotkey = app.board.dropdown.hotkey;
     let rebind = hotkey != old_dropdown.hotkey && app.dropdown.active();
@@ -2038,6 +2072,9 @@ fn apply_board_change(
                 dropdown_mode::unbind(hwnd, state);
             }
         }
+    }
+    if topmost != old_topmost && !dropdown_active(state) {
+        set_normal_z_order(hwnd, topmost, 0);
     }
     if appearance_changed {
         sync_appearance(hwnd, state);
@@ -2442,6 +2479,13 @@ impl Window {
     }
 
     fn apply_selection(&mut self, choice: usize, panel: Option<usize>) -> bool {
+        if choice == ALWAYS_ON_TOP && !self.dropdown.active() {
+            self.board.always_on_top = !self.board.always_on_top;
+            return true;
+        }
+        if let Some(preset) = Preset::from_command(choice) {
+            return preset.apply(self);
+        }
         if let Some(&interval) = choice
             .checked_sub(REFRESH_FIRST)
             .and_then(|index| GUI_INTERVALS_MS.get(index))
@@ -2658,6 +2702,9 @@ impl Window {
             let icon = if pinned { Icon::Pinned } else { Icon::Pin };
             menu.item_icon_checked(DROPDOWN_PIN, "Fixar aberto", icon, pinned);
         } else {
+            let topmost = self.board.always_on_top;
+            let icon = if topmost { Icon::Pinned } else { Icon::Pin };
+            menu.item_icon_checked(ALWAYS_ON_TOP, "Sempre no topo", icon, topmost);
             if unsafe { IsZoomed(hwnd) } != 0 {
                 menu.label_icon("Mover janela", Icon::Move);
                 menu.item_icon(MAXIMIZE_WINDOW, "Restaurar", Icon::Restore);
@@ -2671,6 +2718,16 @@ impl Window {
     }
 
     fn grid_menu(&self, menu: &Menu) {
+        menu.group_icon("Presets", Icon::Layers, |items| {
+            for (i, preset) in PRESETS.iter().enumerate() {
+                items.group_icon(preset.name, preset.icon, |confirm| {
+                    confirm.label(preset.description);
+                    confirm.label("Desfaça com Ctrl+Z nesta sessão.");
+                    confirm.item_icon(PRESET_FIRST + i, "Substituir toda a grade", Icon::Check);
+                });
+            }
+        });
+        menu.separator();
         menu.label("Colunas");
         for count in 1..=MAX_COLUMNS {
             menu.item(

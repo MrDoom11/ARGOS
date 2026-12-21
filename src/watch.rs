@@ -233,16 +233,27 @@ const STORAGE_METRIC_BITS: [u8; STORAGE_SENSOR_COUNT] = [
     storage::WRITE_LATENCY,
 ];
 const GPM_COUNT: usize = GPM_METRICS.len();
-const NVIDIA_MEDIA_FIRST: usize = 9;
+pub(crate) const GPU_TEMPERATURE_INDEX: usize = 0;
+pub(crate) const GPU_POWER_INDEX: usize = 1;
+pub(crate) const VRAM_USED_INDEX: usize = 2;
+pub(crate) const VRAM_FREE_INDEX: usize = 4;
+pub(crate) const NVIDIA_MEDIA_FIRST: usize = 9;
+pub(crate) const NVIDIA_DECODE_INDEX: usize = NVIDIA_MEDIA_FIRST + 1;
 const GPU_SHARED_MEMORY_INDEX: usize = 11;
 pub(crate) const GPU_LIMIT_START: usize = GPU_SHARED_MEMORY_INDEX + 1;
 pub(crate) const PCIE_RX: usize = GPU_LIMIT_START + 2;
 pub(crate) const PCIE_TX: usize = PCIE_RX + 1;
 pub(crate) const GPU_ACTIVITY_INDEX: usize = 5;
+pub(crate) const GPM_FP32_INDEX: usize = GPU_SENSORS.len();
+pub(crate) const GPM_TENSOR_INDEX: usize = GPM_FP32_INDEX + 1;
+pub(crate) const GPM_DRAM_INDEX: usize = GPM_FP32_INDEX + 4;
 const GPU_VIDEO_START: usize = GPU_SENSORS.len() + GPM_COUNT;
 pub(crate) const CPU_USAGE_INDEX: usize = GPU_VIDEO_START + GPU_VIDEO_SENSORS.len();
 pub(crate) const RAM_USED_INDEX: usize = CPU_USAGE_INDEX + 1;
+pub(crate) const RAM_AVAILABLE_INDEX: usize = CPU_USAGE_INDEX + 3;
 pub(crate) const FRAME_SENSOR_START: usize = CPU_USAGE_INDEX + SYSTEM_SENSORS.len();
+pub(crate) const FRAME_TIME_INDEX: usize = FRAME_SENSOR_START + 1;
+pub(crate) const PRESENT_WAIT_INDEX: usize = FRAME_SENSOR_START + 2;
 pub(crate) const BUSIEST_INDEX: usize = CPU_USAGE_INDEX + 4;
 pub(crate) const THERMAL_INDEX: usize = BUSIEST_INDEX + 1;
 pub(crate) const WHEA_INDEX: usize = BUSIEST_INDEX + 2;
@@ -444,6 +455,19 @@ pub(crate) struct GpuSnapshot {
 }
 
 impl GpuSnapshot {
+    pub(crate) fn encoder_index(&self) -> Option<usize> {
+        // Some Radeon drivers report a combined video engine instead of encode/decode.
+        [NVIDIA_MEDIA_FIRST, GPU_VIDEO_START, GPU_VIDEO_START + 2]
+            .into_iter()
+            .find(|&id| self.has_sensor(id))
+    }
+
+    pub(crate) fn decoder_index(&self) -> Option<usize> {
+        [NVIDIA_DECODE_INDEX, GPU_VIDEO_START + 1]
+            .into_iter()
+            .find(|&id| self.has_sensor(id))
+    }
+
     pub(crate) fn has_sensor(&self, index: usize) -> bool {
         if (GPU_VIDEO_START..CPU_USAGE_INDEX).contains(&index) {
             return self.gpu_video_support[index - GPU_VIDEO_START];

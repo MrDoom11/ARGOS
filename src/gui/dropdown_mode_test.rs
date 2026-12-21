@@ -56,6 +56,7 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
     state.borrow_mut().board.window_bounds = Some(saved);
     let send = |msg, wp, lp| unsafe { SendMessageW(hwnd, msg, wp, lp) };
     let visible = || unsafe { IsWindowVisible(hwnd) != 0 };
+    let topmost = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 };
     let strip = || {
         state
             .borrow()
@@ -131,8 +132,11 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
         });
     };
 
+    assert!(!topmost());
     send(RECONFIGURE, 0, 0);
     assert!(state.borrow().dropdown.active());
+    assert!(topmost());
+    assert!(!state.borrow_mut().apply_selection(ALWAYS_ON_TOP, None));
     assert!(!visible());
     assert!(!strip_visible());
     assert!(!overlay_visible());
@@ -332,10 +336,29 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
         state.borrow().board.dropdown.monitor.as_ref(),
         Some(&missing_monitor)
     );
-    assert_eq!(
-        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST,
-        0
-    );
+    assert!(!topmost());
+    assert_translucent_input();
+
+    // A suspended dropdown is a normal window. Keep its independent preference
+    // when the monitor returns, and when switching back to windowed mode.
+    let foreground = unsafe { GetForegroundWindow() };
+    assert!(state.borrow_mut().apply_selection(ALWAYS_ON_TOP, None));
+    set_normal_z_order(hwnd, true, 0);
+    assert!(topmost());
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert_eq!(coords(rect(hwnd)), coords(normal));
+    assert_translucent_input();
+    state.borrow_mut().board.dropdown.monitor = Some(display.id.clone());
+    send(RECONFIGURE, 0, 0);
+    assert!(state.borrow().dropdown.active());
+    assert!(topmost());
+    state.borrow_mut().board.dropdown.enabled = false;
+    send(RECONFIGURE, 0, 0);
+    assert!(!state.borrow().dropdown.active());
+    assert!(topmost());
+    assert!(state.borrow_mut().apply_selection(ALWAYS_ON_TOP, None));
+    set_normal_z_order(hwnd, false, 0);
+    assert!(!topmost());
     assert_translucent_input();
     unsafe { EnableWindow(hwnd, 0) };
     assert!(!overlay_visible());
@@ -436,6 +459,7 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
     assert!(find_submenu(root.0, "Atualizações").is_none());
     assert!(has_direct_command(root.0, UPDATE_CHECK));
     assert!(has_direct_command(root.0, MOVE_WINDOW));
+    assert!(has_direct_command(root.0, ALWAYS_ON_TOP));
     assert!(!has_direct_command(root.0, RUN_AS_ADMIN));
     let administrative = menu_position(panel, "Sempre abrir como administrador").unwrap();
     let autostart = menu_position(panel, "Iniciar com o Windows (requer instalação)").unwrap();
@@ -515,6 +539,13 @@ fn options_menu_groups_related_commands_and_shortcuts_share_controls() {
     assert!(sensor_commands.windows(2).all(|ids| ids[0] != ids[1]));
     let f3 = options_menu(null_mut(), &app, MenuSection::Period, &[], &[], None).unwrap();
     let f4 = options_menu(null_mut(), &app, MenuSection::Grid, &[], &[], None).unwrap();
+    let presets = submenu(f4.0, "Presets");
+    for (i, preset) in PRESETS.iter().enumerate() {
+        assert!(has_direct_command(
+            submenu(presets, preset.name),
+            PRESET_FIRST + i
+        ));
+    }
     assert_eq!(
         app_menu_commands(submenu(panel, "Histórico")),
         app_menu_commands(f3.0)

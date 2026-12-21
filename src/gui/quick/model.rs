@@ -14,6 +14,7 @@ pub(super) enum Page {
     Root,
     Sensors,
     Grid,
+    Presets,
     Look,
     Window,
     Settings,
@@ -269,7 +270,11 @@ impl Layout {
             let y = 96 + 36 * i as i32;
             self.add(area(12, y, LEFT - 12, y + 34), label, Style::Row, Go(page))
                 .icon(icon)
-                .checked(model.page == page || model.parent == page && model.page.is_detail())
+                .checked(
+                    model.page == page
+                        || model.parent == page && model.page.is_detail()
+                        || page == Page::Grid && model.parent == Page::Presets,
+                )
                 .hint(format!("{key}   ›"));
         }
         self.add(
@@ -436,7 +441,7 @@ fn row_icon(action: Action) -> Icon {
             UPDATE_ERROR | UPDATE_CHECK_DETAILS => Error,
             DROPDOWN_TOGGLE => Dropdown,
             DROPDOWN_PREVIEW => Monitor,
-            DROPDOWN_PIN => Pin,
+            DROPDOWN_PIN | ALWAYS_ON_TOP => Pin,
             DROPDOWN_HOTKEY => Keyboard,
             DROPDOWN_CLEAR_HOTKEY => Delete,
             MOVE_WINDOW => Move,
@@ -470,6 +475,7 @@ fn row_icon(action: Action) -> Icon {
         Action::Go(page) => match page {
             Destination::Root => History,
             Destination::Grid => Grid,
+            Destination::Presets => Layers,
             Destination::Window => Monitor,
             Destination::Look => Appearance,
             Destination::About => Help,
@@ -493,6 +499,7 @@ impl Page {
         matches!(
             self,
             Self::Move
+                | Self::Presets
                 | Self::Group
                 | Self::Merge
                 | Self::Process
@@ -508,6 +515,7 @@ impl Page {
             Self::Root => "Menu rápido",
             Self::Sensors => "Sensores",
             Self::Grid => "Grade",
+            Self::Presets => "Presets",
             Self::Look => "Aparência",
             Self::Window => "Janela",
             Self::Settings => "Preferências",
@@ -681,7 +689,7 @@ impl Layout {
                 if cmd == MAXIMIZE_WINDOW && text == "Restaurar" {
                     item.icon(Icon::Restore);
                 }
-                if cmd == DROPDOWN_PIN && checked {
+                if matches!(cmd, DROPDOWN_PIN | ALWAYS_ON_TOP) && checked {
                     item.icon(Icon::Pinned);
                 }
             }
@@ -932,10 +940,12 @@ impl Model {
         };
         for (label, action) in [
             ("Grade · linhas e colunas", Action::Go(Page::Grid)),
+            ("Grade · presets", Action::Go(Page::Presets)),
             (
                 "Aparência · tema, cores e opacidade",
                 Action::Go(Page::Look),
             ),
+            ("Janela · sempre no topo", Action::Go(Page::Window)),
             ("Janela · modo dropdown e atalho", Action::Go(Page::Window)),
             (
                 "Janela · tempo de abertura e largura da faixa",
@@ -962,6 +972,16 @@ impl Model {
         ] {
             if matches(label) {
                 ui.row(label, action).hint("›");
+            }
+        }
+        for (i, preset) in PRESETS.iter().enumerate() {
+            if matches(&format!("Preset · {} {}", preset.name, preset.description)) {
+                ui.row(
+                    format!("Preset · {}", preset.name),
+                    Action::Confirm(PRESET_FIRST + i),
+                )
+                .icon(preset.icon)
+                .hint("›");
             }
         }
         let mut count = 0;
@@ -1007,6 +1027,9 @@ impl Model {
     }
 
     fn grid(&self, app: &Window, ui: &mut Layout, moving: bool) {
+        if !moving {
+            ui.nav("Presets", Icon::Layers, Page::Presets);
+        }
         let b = &app.board;
         let (cols, rows) = if moving {
             (b.columns, b.rows)
@@ -1232,6 +1255,15 @@ impl Model {
     fn settings(&self, app: &Window, ui: &mut Layout, owner: HWND) {
         use Action::{Cmd, Confirm};
         match self.page {
+            Page::Presets => {
+                ui.label("Escolha um preset para ver os sensores.");
+                for (i, preset) in PRESETS.iter().enumerate() {
+                    ui.row(preset.name, Confirm(PRESET_FIRST + i))
+                        .icon(preset.icon)
+                        .hint("›");
+                    ui.label(preset.description);
+                }
+            }
             Page::Look => {
                 let a = app.board.appearance;
                 ui.label("Tema").icon(Icon::Appearance);
@@ -1288,11 +1320,11 @@ impl Model {
                 }
             }
             Page::Window => {
-                ui.label("Modo dropdown").icon(Icon::Dropdown);
-                ui.commands(app, |m| dropdown_menu(m, app, &self.displays));
-                ui.rule();
                 ui.label("Controles da janela").icon(Icon::Monitor);
                 ui.commands(app, |m| app.window_menu(owner, m));
+                ui.rule();
+                ui.label("Modo dropdown").icon(Icon::Dropdown);
+                ui.commands(app, |m| dropdown_menu(m, app, &self.displays));
             }
             Page::Settings => {
                 ui.label("Inicialização").icon(Icon::Power);
@@ -1338,14 +1370,49 @@ impl Model {
                 ui.row("Canal na Twitch", Cmd(ABOUT_TWITCH)).hint("↗");
             }
             Page::Confirm(id) => {
-                ui.label(match id {
-                    RESET_COLORS if self.parent == Page::Cell => {
-                        "Restaurar as cores deste mostrador?"
+                if let Some(preset) = Preset::from_command(id) {
+                    let layout = preset.layout(app);
+                    ui.label(preset.name)
+                        .icon(preset.icon)
+                        .hint(format!("{} × {}", layout.columns, layout.rows));
+                    if preset.is_developer() {
+                        let count: usize = layout.panels.iter().map(Vec::len).sum();
+                        let used = layout.panels.iter().filter(|cell| !cell.is_empty()).count();
+                        ui.label(format!("{count} sensores em {used} de 24 células"));
+                        ui.label("Temperatura, uso de CPU e GPU, VRAM")
+                            .icon(Icon::Cpu);
+                        ui.label("Atividade dos discos, FPS e ping do jogo");
+                        ui.label("Potência, Tensor, RAM e escrita")
+                            .icon(Icon::Power);
+                        ui.label("Intervalo entre quadros e jitter do jogo");
+                        ui.label("Vídeo, FP32, PCIe e leitura").icon(Icon::Gpu);
+                        ui.label("Tempo em Present() e ping personalizado");
+                        ui.label("WHEA, limites, banda da VRAM").icon(Icon::Sensors);
+                        ui.label("Latência de leitura, tráfego e apps");
+                        if used < layout.panels.len() {
+                            ui.label("Células sem sensor ficam vazias.");
+                        }
+                    } else if let Some(snapshot) = &app.snapshot {
+                        for &slot in layout.panels.iter().flatten() {
+                            if let Some(name) = app.series_title(snapshot, slot) {
+                                ui.label(name).icon(sensor_icon(app, slot));
+                            }
+                        }
+                    } else {
+                        ui.label(preset.description);
                     }
-                    RESET_COLORS => "Restaurar as cores de todos os sensores?",
-                    RECOVER_LAYOUT => "Usar a grade salva pela versão estável?",
-                    _ => "Substituir a seleção pela configuração inicial?",
-                });
+                    ui.rule();
+                    ui.label("Substituir todas as páginas da grade?");
+                } else {
+                    ui.label(match id {
+                        RESET_COLORS if self.parent == Page::Cell => {
+                            "Restaurar as cores deste mostrador?"
+                        }
+                        RESET_COLORS => "Restaurar as cores de todos os sensores?",
+                        RECOVER_LAYOUT => "Usar a grade salva pela versão estável?",
+                        _ => "Substituir a seleção pela configuração inicial?",
+                    });
+                }
                 ui.label("Você pode desfazer com Ctrl+Z.");
                 ui.segments(&[
                     ("Cancelar".into(), Action::Back, false),

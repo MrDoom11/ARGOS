@@ -50,6 +50,91 @@ fn apps_category_includes_exactly_six_independent_sensors() {
 }
 
 #[test]
+fn presets_preview_and_cancel_without_touching_the_board() {
+    let state = RefCell::new(sample());
+    let original = state.borrow().board.clone();
+    let mut model = Model::new(Page::Grid, 0);
+    let build = |model: &Model| model.build(&state.borrow(), null_mut());
+    let nav = Action::Go(Page::Presets);
+    assert!(build(&model).items.iter().any(|item| item.action == nav));
+    model.execute(null_mut(), &state, nav);
+    assert_eq!(build(&model).limit(), 0);
+    for (i, preset) in PRESETS.iter().enumerate() {
+        let cmd = PRESET_FIRST + i;
+        let layout = build(&model);
+        let entry = layout
+            .items
+            .iter()
+            .find(|it| it.text == preset.name)
+            .unwrap();
+        assert_eq!(entry.action, Action::Confirm(cmd));
+        model.execute(null_mut(), &state, entry.action);
+        assert_eq!(model.page, Page::Confirm(cmd));
+        let preview = build(&model);
+        assert_eq!(preview.limit(), 0);
+        let heading = preview
+            .items
+            .iter()
+            .find(|it| it.text == preset.name)
+            .unwrap();
+        if preset.is_developer() {
+            assert_eq!(heading.hint, "6 × 4");
+            assert!(preview.items.iter().any(|it| it.text.contains("células")));
+        } else {
+            assert!(heading.hint.ends_with(" × 2"));
+        }
+        assert!(preview.items.iter().any(|it| it.action == Action::Cmd(cmd)));
+        model.execute(null_mut(), &state, Action::Back);
+        assert_eq!(model.page, Page::Presets);
+    }
+    model.back();
+    assert_eq!(model.page, Page::Grid);
+    assert_eq!(state.borrow().board, original);
+    assert!(!state.borrow().history.available(UNDO));
+    model.navigate(Page::Search);
+    model.filter = "streaming".to_owned();
+    assert!(
+        build(&model)
+            .items
+            .iter()
+            .any(|it| matches!(it.action, Action::Confirm(_)))
+    );
+}
+
+#[test]
+fn normal_window_pin_is_visible_and_searchable() {
+    let mut app = sample();
+    let model = Model::new(Page::Window, 0);
+    for selected in [false, true] {
+        let layout = model.build(&app, null_mut());
+        let pin = layout
+            .items
+            .iter()
+            .find(|it| it.action == Action::Cmd(ALWAYS_ON_TOP))
+            .unwrap();
+        assert_eq!(pin.selected, selected);
+        assert_eq!(pin.text, "Sempre no topo");
+        assert!(pin.rect.bottom <= BOTTOM);
+        assert!(
+            !layout
+                .items
+                .iter()
+                .any(|it| it.action == Action::Cmd(DROPDOWN_PIN))
+        );
+        assert!(app.apply_selection(ALWAYS_ON_TOP, None));
+    }
+    let mut search = Model::new(Page::Search, 0);
+    search.filter = "sempre topo".to_owned();
+    assert!(
+        search
+            .build(&app, null_mut())
+            .items
+            .iter()
+            .any(|it| it.action == Action::Go(Page::Window))
+    );
+}
+
+#[test]
 fn grid_and_position_commands_cover_the_last_slot_without_overlap() {
     let mut app = sample();
     let mut model = Model::new(Page::Grid, 0);
@@ -216,6 +301,44 @@ fn editing_is_reachable_from_root_and_sliders_only_commit_on_release() {
 }
 
 #[test]
+fn pin_changes_the_window_style_while_the_topmost_quick_menu_is_open() {
+    let _desktop = TEST_DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = OwnedWindow(unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            -32000,
+            -32000,
+            100,
+            100,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    });
+    assert!(!owner.0.is_null());
+    let app = sample();
+    let cell = view(&app, &Model::new(Page::Window, 0));
+    let (menu, _) = popup(owner.0, &cell).unwrap();
+    unsafe {
+        ShowWindow(owner.0, SW_SHOWNOACTIVATE);
+        ShowWindow(menu.0, SW_SHOWNOACTIVATE);
+    }
+    let topmost =
+        |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 };
+    assert!(topmost(menu.0));
+    assert!(!topmost(owner.0));
+    for enabled in [true, false, true] {
+        set_normal_z_order(owner.0, enabled, 0);
+        assert_eq!(topmost(owner.0), enabled);
+        assert!(unsafe { IsWindowVisible(menu.0) } != 0);
+    }
+}
+
+#[test]
 fn native_popup_routes_mouse_and_edit_changes_and_releases_its_window() {
     let app = sample();
     let cell = view(&app, &Model::new(Page::Grid, 0));
@@ -362,6 +485,7 @@ fn interactive_rows_and_sensor_tabs_have_icons() {
     for page in [
         Page::Sensors,
         Page::Grid,
+        Page::Presets,
         Page::Look,
         Page::Cell,
         Page::Window,

@@ -303,7 +303,11 @@ fn key(hwnd: HWND, edit: HWND, msg: &MSG, cell: &RefCell<Popup>) -> bool {
 }
 impl Model {
     fn navigate(&mut self, page: Page) {
-        if page.is_detail() {
+        if page == Page::Presets {
+            self.parent = Page::Grid;
+        } else if matches!(page, Page::Confirm(id) if Preset::from_command(id).is_some()) {
+            self.parent = Page::Presets;
+        } else if page.is_detail() {
             self.parent = self.page;
         } else {
             self.parent = Page::Root;
