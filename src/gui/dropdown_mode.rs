@@ -264,16 +264,9 @@ fn leave(hwnd: HWND, state: &RefCell<Window>) {
         let layered = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & mask;
         let style = (active.normal_style & !mask) | layered;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED,
-        );
     }
+    let topmost = state.borrow().board.always_on_top;
+    set_normal_z_order(hwnd, topmost, SWP_FRAMECHANGED);
     restore_window_bounds(hwnd, active.normal_bounds);
     show_normal(hwnd);
     stop_if_idle(hwnd, state);

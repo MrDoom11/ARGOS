@@ -264,6 +264,72 @@ mod tests {
     }
 
     #[test]
+    fn presets_replace_all_pages_as_one_edit_and_keep_preferences() {
+        let mut app = panel();
+        app.board.columns = 3;
+        app.board.rows = 2;
+        app.board.refresh_ms = 200;
+        app.board.period = 3;
+        app.board.always_on_top = true;
+        app.board.appearance.opacity = 45;
+        app.board.network_interface = Some(5);
+        app.board.set_alias(CPU_USAGE_INDEX, "Carga");
+        app.board.set_color(CPU_USAGE_INDEX, Some(0x123456));
+        app.monitor.set_frame_target(FrameTarget::Process(123));
+        assert!(app.board.group(1, 0));
+        assert!(app.place_panel(1, 99));
+        let original = app.board.clone();
+        let scroll = app.scroll_row;
+        assert_ne!(scroll, 0);
+        for (i, preset) in PRESETS.iter().enumerate() {
+            let cmd = PRESET_FIRST + i;
+            assert!(app.record_edit(|app| app.apply_selection(cmd, None)));
+            let applied = app.board.clone();
+            assert_eq!(app.scroll_row, 0);
+            assert_eq!(app.page_count(), 1);
+            assert_eq!(applied.panels.len(), app.slots());
+            assert_eq!(applied.refresh_ms, 200);
+            assert_eq!(applied.period, 3);
+            assert!(applied.always_on_top);
+            assert_eq!(applied.appearance.opacity, 45);
+            assert_eq!(applied.network_interface, Some(5));
+            assert_eq!(applied.alias(CPU_USAGE_INDEX), Some("Carga"));
+            assert_eq!(applied.color(CPU_USAGE_INDEX), Some(0x123456));
+            assert_eq!(app.monitor.frame_target(), FrameTarget::Process(123));
+            assert_eq!(applied.panels, preset.layout(&app).panels);
+            for (index, cell) in applied.panels.iter().enumerate() {
+                if !cell.is_empty() {
+                    assert!(applied.supports(index, applied.display(index)));
+                    assert!(
+                        cell.iter().all(|&id| id >= CPU_USAGE_INDEX),
+                        "no GPU in this fixture"
+                    );
+                }
+            }
+            assert!(!app.record_edit(|app| app.apply_selection(cmd, None)));
+            assert!(app.step_history(UNDO));
+            assert_eq!(app.board, original);
+            assert_eq!(app.scroll_row, scroll);
+            assert!(!app.history.available(UNDO));
+            assert!(app.step_history(REDO));
+            assert_eq!(app.board, applied);
+            assert!(app.step_history(UNDO));
+        }
+    }
+
+    #[test]
+    fn normal_window_pinning_is_independent_of_dropdown_history() {
+        let mut app = panel();
+        assert!(app.record_edit(|app| app.apply_selection(ALWAYS_ON_TOP, None)));
+        assert!(app.board.always_on_top);
+        assert!(!app.board.dropdown.enabled);
+        assert!(app.step_history(UNDO));
+        assert!(!app.board.always_on_top);
+        assert!(app.step_history(REDO));
+        assert!(app.board.always_on_top);
+    }
+
+    #[test]
     fn undo_reapplies_monitor_and_dropdown_choices() {
         let mut app = panel();
         let original = app.board.clone();

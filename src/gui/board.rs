@@ -231,6 +231,7 @@ pub(super) struct Board {
     pub(super) ping_targets: Vec<String>,
     pub(super) appearance: Appearance,
     pub(super) dropdown: DropdownSettings,
+    pub(super) always_on_top: bool,
     pub(super) run_as_admin: bool,
     // The leading sensor is unique across the board and travels with its panel.
     displays: BTreeMap<usize, Display>,
@@ -254,6 +255,7 @@ impl Board {
             ping_targets: Vec::new(),
             appearance: Appearance::default(),
             dropdown: DropdownSettings::default(),
+            always_on_top: false,
             run_as_admin: false,
             displays: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -800,14 +802,25 @@ impl Board {
     }
 
     pub(super) fn reset_selection(&mut self, active: impl IntoIterator<Item = usize>) {
-        self.displays.clear();
         let mut seen = vec![false; self.colors.len()];
-        self.panels = active
+        let panels = active
             .into_iter()
             .filter(|&sensor| mark_new(&mut seen, sensor))
             .take(MAX_SLOTS)
             .map(|sensor| vec![sensor])
             .collect();
+        self.reset_panels(panels);
+    }
+
+    pub(super) fn reset_panels(&mut self, panels: Vec<Vec<usize>>) {
+        self.displays.clear();
+        self.panels = panels;
+        // Only mixed groups (such as state indicators or app rankings) need a list.
+        for index in 0..self.panels.len() {
+            if self.panels[index].len() > 1 && !self.supports(index, Display::Graph) {
+                self.set_display(index, Display::List);
+            }
+        }
     }
 
     fn remove_empty_panel(&mut self, index: usize) {
@@ -857,6 +870,9 @@ impl Board {
             self.fps_ceiling,
             self.appearance.opacity,
         );
+        if self.always_on_top {
+            text.push_str("always_on_top=true\n");
+        }
         if self.run_as_admin {
             text.push_str("run_as_admin=true\n");
         }
@@ -1010,6 +1026,11 @@ impl Board {
                 "opacity" => {
                     if let Ok(opacity @ 0..=100) = value.parse() {
                         board.appearance.opacity = opacity;
+                    }
+                }
+                "always_on_top" => {
+                    if let Ok(enabled) = value.parse() {
+                        board.always_on_top = enabled;
                     }
                 }
                 "run_as_admin" => {
@@ -1860,6 +1881,21 @@ mod tests {
         assert!(text.contains("fps_ceiling=144\n"));
         let invalid = format!("{text}fps_ceiling=0\nfps_ceiling=65536\nfps_ceiling=-1\n");
         assert_eq!(Board::decode(&invalid), Some(board));
+    }
+
+    #[test]
+    fn topmost_is_opt_in_and_survives_reopening_the_dashboard() {
+        let mut board = Board::decode("version=1\npanel=cpu-usage\n").unwrap();
+        assert!(!board.always_on_top);
+        board.always_on_top = true;
+        let text = board.encode();
+        assert_eq!(Board::decode(&text).as_ref(), Some(&board));
+        assert_eq!(
+            Board::decode(&format!("{text}always_on_top=invalid\n")).as_ref(),
+            Some(&board)
+        );
+        board.always_on_top = false;
+        assert_eq!(Board::decode(&board.encode()), Some(board));
     }
 
     #[test]

@@ -88,15 +88,37 @@ Na primeira abertura, o guia rápido apresenta os controles. Se houver um segund
 | Localizar um sensor ou ajuste | Use **Ctrl+K** no menu rápido. A busca reconhece o nome original e o nome personalizado. Arraste o menu pelo cabeçalho para ver a grade enquanto edita. |
 | Escolher sensores e renomeá-los | Abra **Sensores** (`F2`) e selecione uma categoria. Em **Ativos**, as leituras aparecem agrupadas por célula. Clique no lápis para editar o nome. |
 | Ajustar a grade | Use **Grade** (`F4`) e clique no canto inferior direito da área desejada. O limite é de 10 × 10, até 100 posições. |
+| Aplicar um preset | Abra **Grade → Presets**, escolha um perfil e confira os sensores antes de confirmar. Use **Ctrl+Z** para voltar à grade anterior na mesma sessão. |
 | Escolher um mostrador | Clique em uma célula para mudar o formato. Use gráfico, valor, barra, ranking ou lista, conforme a leitura. Mescle curvas da mesma unidade ou agrupe até três leituras em uma lista. |
 | Reorganizar o painel | Ative **Editar grade** para arrastar as células mesmo com opacidade de 0%. Clique em **Concluir** para voltar ao comportamento anterior. Escolher um sensor ativo em uma célula vazia move o mostrador inteiro. |
 | Desfazer ou refazer | Com o painel em foco, use **Ctrl+Z** ou **Ctrl+Y**. O histórico guarda até 32 alterações na sessão. O ARGOS salva a configuração ao fechar e descarta o histórico de edição. |
 | Mover ou redimensionar a janela | Abra **Janela → Mover janela** e arraste o painel. Arraste as bordas para redimensionar. No modo normal, é possível encaixar a janela com o FancyZones do PowerToys. |
+| Manter o painel visível | Ative **Janela → Sempre no topo** para manter o ARGOS acima das janelas comuns. A opção fica salva e volta a valer ao sair do modo dropdown. |
 | Ajustar tema, opacidade e cores | Abra **Aparência**. Com opacidade abaixo de 100%, use a faixa superior de 10 pixels para acessar o menu. Fora do modo de edição, a barra de rolagem continua interativa e os demais cliques passam para o aplicativo de baixo. |
 | Mudar o período visível | Em **Histórico** (`F3`), escolha 30 s, 1 min, 2 min ou 5 min. |
 | Alterar a cadência de leitura | Em **Coleta**, escolha 100, 200, 500 ou 1.000 ms. O painel preserva até cinco minutos de histórico. O GPM da NVIDIA exige no mínimo 101 ms. |
 
 A coleta continua enquanto a janela estiver minimizada. Para mostrar o painel outra vez, clique no ícone do ARGOS perto do relógio. As preferências de gráficos, aparência e posição da janela ficam em `%LOCALAPPDATA%\ARGOS\dashboard-multi.cfg`. Layouts da versão 0.2.x podem ser reaproveitados na primeira abertura.
+
+### Presets
+
+Cada preset substitui todas as páginas da grade por uma página editável. A prévia indica as dimensões antes de confirmar. O ARGOS preserva os nomes personalizados, as cores, o intervalo de coleta, o histórico selecionado e as preferências da janela.
+
+Os presets usam gráficos para todas as leituras compatíveis, incluindo FPS e 1% Low. O consumo por aplicativo mantém o ranking, o limite térmico da CPU mostra o estado e os erros WHEA usam um contador.
+
+| Preset | Leituras |
+| --- | --- |
+| Visão geral | Uso de CPU e GPU, RAM, VRAM, download e upload. |
+| Jogos | FPS, 1% Low, intervalo entre quadros, GPU Busy, CPU, GPU, RAM e VRAM. |
+| Streaming | Upload, CPU, GPU, FPS, RAM e codificação de vídeo. |
+| Temperatura e energia | Temperatura e potência da CPU e da GPU, limite térmico da CPU e erros WHEA. |
+| Rede | Download, upload, consumo por aplicativo, ping, jitter e perda no jogo. |
+| Consumo por app | Rankings separados de CPU, GPU, RAM, VRAM, disco e rede. |
+| Escolha do desenvolvedor | Grade 6 × 4 com até 40 sensores. Mescla as curvas de CPU e GPU, memória, vídeo, PCIe, discos e rede. Inclui FPS, latências, erros WHEA, limites de hardware e consumo dos apps. |
+
+Os presets usam a primeira GPU monitorada. Em **Streaming**, o ARGOS usa o motor de vídeo combinado quando a Radeon só expõe esse contador e mostra a VRAM quando não há contador de codificação ou de vídeo disponível. O aplicativo monitorado e a interface de rede continuam os mesmos.
+
+**Escolha do desenvolvedor** preserva a posição das 24 células. Compara até dois volumes, dando preferência às unidades C: e Y:, e mantém os destinos de ping configurados. Quando faltar algum dispositivo, a célula mostra as demais curvas do grupo ou fica vazia. Na última linha, duas listas agrupam os limites de CPU e GPU e os apps com maior uso de CPU e RAM.
 
 ### Modo dropdown
 
