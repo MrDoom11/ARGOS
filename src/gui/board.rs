@@ -5,10 +5,11 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+use super::PERIODS;
 use super::appearance::{Appearance, Theme};
 use super::ping_targets::normalize_target;
 use crate::game_network::custom_ping::MAX_TARGETS;
@@ -41,7 +42,6 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DROPDOWN_CONFIG_BYTES: u64 = 8192;
 const MAX_GPU_BINDINGS: usize = MAX_SLOTS * CPU_USAGE_INDEX;
 const MAX_STORAGE_BINDINGS: usize = MAX_SLOTS * STORAGE_SENSOR_COUNT;
-const PERIOD_SECONDS: [u32; 4] = [30, 60, 120, 300];
 const DEFAULT_REFRESH_MS: u32 = 1000;
 const MAX_COLORREF: u32 = 0x00ff_ffff;
 const MAX_MONITOR_ID_BYTES: usize = 512;
@@ -241,6 +241,10 @@ pub(super) struct Board {
 }
 
 impl Board {
+    pub(super) fn history_window(&self) -> Duration {
+        Duration::from_secs(PERIODS[self.period].0)
+    }
+
     pub(super) fn new(active: impl IntoIterator<Item = usize>) -> Self {
         let mut board = Self {
             columns: INITIAL_SENSORS.len(),
@@ -510,29 +514,61 @@ impl Board {
                 continue;
             }
             let slot = self.register_gpu_sensor(gpu_id, true, base);
-            let already_bound = self.contains(slot);
-            for panel in &mut self.panels {
-                if already_bound {
-                    panel.retain(|&sensor| sensor != base);
-                } else if let Some(sensor) = panel.iter_mut().find(|sensor| **sensor == base) {
-                    *sensor = slot;
-                }
-            }
-            if let Some(view) = self.displays.remove(&base)
-                && !already_bound
-            {
-                self.displays.insert(slot, view);
-            }
-            if let Some(color) = self.colors[base].take() {
-                self.colors[slot].get_or_insert(color);
-            }
-            if let Some(alias) = self.aliases.remove(&base) {
-                self.aliases.entry(slot).or_insert(alias);
-            }
+            self.move_gpu_sensor(base, slot);
             changed = true;
         }
         self.trim_empty_tail();
         changed
+    }
+
+    // Keep the same slot (including its undo history) when a PnP selection
+    // acquires its driver ID. Older saved profiles may already own that ID.
+    pub(super) fn bind_gpu_identity(&mut self, pnp: &str, id: &str) {
+        if pnp == id || !is_persistent_gpu_id(id) {
+            return;
+        }
+        for gpu in &mut self.gpu_ids {
+            if gpu == pnp {
+                id.clone_into(gpu);
+            }
+        }
+        let first = sensor_catalog().count();
+        for i in 0..self.device_sensors.len() {
+            let Some((gpu, base)) = self.gpu_sensor(first + i) else {
+                continue;
+            };
+            if gpu != pnp {
+                continue;
+            }
+            if let Some(slot) = self.gpu_sensor_slot(id, base) {
+                self.move_gpu_sensor(first + i, slot);
+            } else if let DeviceSensor::Gpu(binding) = &mut self.device_sensors[i] {
+                id.clone_into(&mut binding.gpu_id);
+            }
+        }
+        self.trim_empty_tail();
+    }
+
+    fn move_gpu_sensor(&mut self, old: usize, slot: usize) {
+        let already_bound = self.contains(slot);
+        for panel in &mut self.panels {
+            if already_bound {
+                panel.retain(|&sensor| sensor != old);
+            } else if let Some(sensor) = panel.iter_mut().find(|sensor| **sensor == old) {
+                *sensor = slot;
+            }
+        }
+        if let Some(view) = self.displays.remove(&old)
+            && !already_bound
+        {
+            self.displays.insert(slot, view);
+        }
+        if let Some(color) = self.colors[old].take() {
+            self.colors[slot].get_or_insert(color);
+        }
+        if let Some(alias) = self.aliases.remove(&old) {
+            self.aliases.entry(slot).or_insert(alias);
+        }
     }
 
     pub(super) fn sensor_unit(&self, slot: usize) -> Option<&'static str> {
@@ -865,7 +901,7 @@ impl Board {
             "{VERSION}\ncolumns={}\nrows={}\nperiod={}\nrefresh_ms={}\nfps_ceiling={}\ntheme={theme}\nopacity={}\n",
             self.columns,
             self.rows,
-            PERIOD_SECONDS[self.period],
+            self.history_window().as_secs(),
             self.refresh_ms,
             self.fps_ceiling,
             self.appearance.opacity,
@@ -999,9 +1035,9 @@ impl Board {
                 "columns" => board.columns = bounded(value, MAX_COLUMNS).unwrap_or(board.columns),
                 "rows" => board.rows = bounded(value, MAX_ROWS).unwrap_or(board.rows),
                 "period" => {
-                    if let Ok(seconds) = value.parse::<u32>()
+                    if let Ok(seconds) = value.parse::<u64>()
                         && let Some(index) =
-                            PERIOD_SECONDS.iter().position(|&period| period == seconds)
+                            PERIODS.iter().position(|&(period, _)| period == seconds)
                     {
                         board.period = index;
                     }
@@ -1523,6 +1559,31 @@ mod tests {
             hex::encode(radeon)
         );
         assert_eq!(Board::decode(&invalid).unwrap(), board);
+    }
+
+    #[test]
+    fn gpu_identity_upgrade_preserves_the_layout_and_previous_customizations() {
+        let mut board = Board::new([]);
+        let pnp = r"nvidia:pnp:PCI\VEN_10DE&DEV_1234\A";
+        let id = "nvidia:GPU-123";
+        board.gpu_ids.push(pnp.to_owned());
+        let saved = board.register_gpu_sensor(id, true, 1);
+        assert!(board.set_alias(saved, "Temperatura RTX"));
+        let a = board.register_gpu_sensor(pnp, true, 0);
+        let b = board.register_gpu_sensor(pnp, true, 1);
+        board.toggle(a, 0);
+        board.toggle(b, 0);
+        assert!(board.set_color(a, Some(0x0012_3456)));
+        board.bind_gpu_identity(pnp, id);
+        board.bind_gpu_identity(pnp, id);
+        assert_eq!(board.gpu_ids, [id]);
+        assert_eq!(board.gpu_sensor(a), Some((id, 0)));
+        assert_eq!(board.color(a), Some(0x0012_3456));
+        assert!(board.contains(saved) && !board.contains(b));
+        let saved = Board::decode(&board.encode()).unwrap();
+        let b = saved.gpu_sensor_slot(id, 1).unwrap();
+        assert_eq!(saved.alias(b), Some("Temperatura RTX"));
+        assert!(saved.contains(b));
     }
 
     #[test]

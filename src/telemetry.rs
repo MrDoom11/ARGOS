@@ -49,28 +49,85 @@ impl Cadence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HistoryWindow {
+    duration: Duration,
+    // Keep the cutoff even if the user expands the window before the next
+    // collection, or ETW delivers an old measurement after the change.
+    discarded_through: Option<Instant>,
+}
+
+impl HistoryWindow {
+    pub(crate) fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            discarded_through: None,
+        }
+    }
+
+    pub(crate) fn resize(&mut self, now: Instant, duration: Duration) {
+        let cutoff = now.checked_sub(self.duration.min(duration));
+        self.discarded_through = self.discarded_through.max(cutoff);
+        self.duration = duration;
+    }
+
+    pub(crate) fn contains(self, now: Instant, at: Instant) -> bool {
+        self.discarded_through.is_none_or(|cutoff| at > cutoff)
+            && now.saturating_duration_since(at) < self.duration
+    }
+
+    fn capacity(self, fastest: Duration) -> usize {
+        self.duration.as_nanos().div_ceil(fastest.as_nanos()) as usize
+    }
+}
+
 pub(crate) struct History<T> {
     points: VecDeque<(Instant, T)>,
-    retention: Duration,
+    window: HistoryWindow,
+    fastest: Duration,
     capacity: usize,
 }
 
 impl<T> History<T> {
-    pub(crate) fn new(retention: Duration, capacity: usize) -> Self {
+    pub(crate) fn new(retention: Duration, fastest: Duration) -> Self {
+        let window = HistoryWindow::new(retention);
         Self {
-            // Do not reserve five minutes at the fastest rate for every
-            // inactive sensor. Grow in bounded steps as points arrive.
-            points: VecDeque::with_capacity(capacity.min(300)),
-            retention,
-            capacity,
+            points: VecDeque::new(),
+            window,
+            fastest,
+            capacity: window.capacity(fastest),
         }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Also expire idle series, which may not receive another push for a while.
+    pub(crate) fn retain_window(&mut self, now: Instant, window: HistoryWindow) -> bool {
+        let resized = self.window != window;
+        let shrinking = window.duration < self.window.duration;
+        let len = self.len();
+        if resized {
+            self.window = window;
+            self.capacity = window.capacity(self.fastest);
+            // A burst can contain more points than the new window allows.
+            self.points.drain(..len.saturating_sub(self.capacity));
+        }
+        self.prune(now);
+        if self.points.is_empty() && len != 0 {
+            self.points.shrink_to_fit();
+        } else if shrinking || (resized && self.len() < len) {
+            self.points.shrink_to(16);
+        }
+        self.len() != len || resized
     }
 
     fn reserve_point(&mut self) {
         let len = self.points.len();
         if len == self.points.capacity() && len < self.capacity {
             self.points
-                .reserve_exact(len.max(1).min(self.capacity - len));
+                .reserve_exact(len.max(16).min(self.capacity - len));
         }
     }
 
@@ -80,10 +137,15 @@ impl<T> History<T> {
                 .back()
                 .is_none_or(|(previous, _)| *previous <= at)
         );
-        self.prune(at);
-        if self.capacity == 0 || self.retention.is_zero() {
+        if self.capacity == 0
+            || self
+                .window
+                .discarded_through
+                .is_some_and(|cutoff| at <= cutoff)
+        {
             return;
         }
+        self.prune(at);
         if self.points.len() == self.capacity {
             self.points.pop_front();
         }
@@ -99,7 +161,7 @@ impl<T> History<T> {
         if at > latest {
             return self.push(at, value);
         }
-        if latest.duration_since(at) >= self.retention {
+        if !self.window.contains(latest, at) {
             return;
         }
         match self.points.binary_search_by_key(&at, |(time, _)| *time) {
@@ -119,9 +181,11 @@ impl<T> History<T> {
     }
 
     pub(crate) fn prune(&mut self, at: Instant) {
-        while self.points.front().is_some_and(|(timestamp, _)| {
-            at.saturating_duration_since(*timestamp) >= self.retention
-        }) {
+        while self
+            .points
+            .front()
+            .is_some_and(|&(time, _)| !self.window.contains(at, time))
+        {
             self.points.pop_front();
         }
     }
@@ -133,11 +197,10 @@ impl<T> History<T> {
     pub(crate) fn within(
         &self,
         now: Instant,
-        window: Duration,
-    ) -> impl ExactSizeIterator<Item = (Instant, &T)> + Clone + '_ {
+    ) -> impl ExactSizeIterator<Item = (Instant, &T)> + DoubleEndedIterator + Clone + '_ {
         let first = self
             .points
-            .partition_point(|(at, _)| now.saturating_duration_since(*at) >= window);
+            .partition_point(|(at, _)| !self.window.contains(now, *at));
         self.points.range(first..).map(|(at, value)| (*at, value))
     }
 
@@ -189,7 +252,7 @@ mod tests {
     fn backfilled_samples_update_their_window_and_preserve_later_gaps() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        let mut history = History::new(Duration::from_secs(5), 3);
+        let mut history = History::new(Duration::from_secs(5), Duration::from_secs(2));
         history.push(at(3), Some(16));
         history.push(at(6), None);
         history.upsert(at(4), Some(50));
@@ -213,7 +276,7 @@ mod tests {
     #[test]
     fn expiration_preserves_a_gap_and_a_valid_zero_inside_the_window() {
         let start = Instant::now();
-        let mut history = History::new(Duration::from_secs(3), 10);
+        let mut history = History::new(Duration::from_secs(3), Duration::from_millis(300));
         history.push(start, Some(12));
         history.push(start + Duration::from_secs(1), None);
         history.push(start + Duration::from_secs(2), Some(0));
@@ -235,7 +298,7 @@ mod tests {
     #[test]
     fn growing_history_keeps_five_minutes_with_a_late_event_and_a_rate_change() {
         let start = Instant::now();
-        let mut history = History::new(Duration::from_secs(300), 3000);
+        let mut history = History::new(Duration::from_secs(300), Duration::from_millis(100));
         assert!(history.points.capacity() < 3000);
         for tick in 0..3000 {
             if tick != 150 {
@@ -251,9 +314,65 @@ mod tests {
     }
 
     #[test]
+    fn selected_window_bounds_samples_and_releases_the_larger_allocation() {
+        let start = Instant::now();
+        for ms in [100, 101, 200, 500, 1000] {
+            let interval = Duration::from_millis(ms);
+            let mut window = HistoryWindow::new(Duration::from_secs(300));
+            let mut history = History::new(window.duration, interval);
+            let count = history.capacity();
+            let at = |i: usize| start + interval * i as u32;
+            for i in 1..=count {
+                history.push(at(i), i);
+            }
+            for seconds in [300, 120, 60, 30] {
+                window.resize(at(count), Duration::from_secs(seconds));
+                history.retain_window(at(count), window);
+                let expected = (seconds * 1000).div_ceil(ms) as usize;
+                assert_eq!(history.capacity(), expected);
+                assert_eq!(history.len(), expected);
+                assert_eq!(history.points.capacity(), expected);
+                assert_eq!(*history.iter().next().unwrap().1, count - expected + 1);
+            }
+            let kept = history.len();
+            window.resize(at(count), Duration::from_secs(300));
+            history.retain_window(at(count), window);
+            assert_eq!(history.len(), kept);
+            assert_eq!(history.points.capacity(), kept);
+            history.push(at(count + 1), count + 1);
+            assert_eq!(history.len(), kept + 1);
+        }
+    }
+
+    #[test]
+    fn quick_resize_and_late_samples_cannot_restore_discarded_data() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut window = HistoryWindow::new(Duration::from_secs(300));
+        let mut history = History::new(window.duration, Duration::from_millis(100));
+        for second in 0..=90 {
+            history.push(at(second), second);
+        }
+        // Both changes arrive before the worker polls again.
+        window.resize(at(90), Duration::from_secs(30));
+        window.resize(at(91), Duration::from_secs(120));
+        history.retain_window(at(91), window);
+        history.upsert(at(61), 61);
+        history.upsert(at(80), 800);
+        assert_eq!(history.len(), 29);
+        assert_eq!(history.iter().next().unwrap().1, &62);
+        assert!(history.iter().any(|(_, value)| *value == 800));
+        assert!(history.retain_window(at(210), window));
+        assert_eq!(history.len(), 0);
+        assert_eq!(history.points.capacity(), 0);
+        history.upsert(at(61), 61);
+        assert_eq!(history.len(), 0);
+    }
+
+    #[test]
     fn full_history_replaces_the_oldest_point() {
         let start = Instant::now();
-        let mut history = History::new(Duration::from_secs(60), 2);
+        let mut history = History::new(Duration::from_secs(60), Duration::from_secs(30));
         for value in 0..10 {
             history.push(start + Duration::from_secs(value), value);
         }

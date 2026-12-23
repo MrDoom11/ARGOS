@@ -1,8 +1,30 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::adlx::{self, Adlx};
 use crate::cli::GpuIndex;
 use crate::nvml::{self, Nvml};
+
+mod native;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Vendor {
+    Nvidia,
+    Radeon,
+}
+
+impl Vendor {
+    pub(crate) const ALL: [Self; 2] = [Self::Nvidia, Self::Radeon];
+}
+
+impl GpuIndex {
+    pub(crate) fn vendor(self) -> Vendor {
+        match self {
+            Self::Nvidia(_) => Vendor::Nvidia,
+            Self::Radeon(_) => Vendor::Radeon,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Selection {
@@ -10,6 +32,17 @@ pub(crate) enum Selection {
     Auto,
     Index(GpuIndex),
     Device(String),
+}
+
+impl Selection {
+    pub(crate) fn vendor(&self) -> Option<Vendor> {
+        match self {
+            Self::Index(index) => Some(index.vendor()),
+            Self::Device(id) if id.starts_with("nvidia:") => Some(Vendor::Nvidia),
+            Self::Device(id) if id.starts_with("radeon:") => Some(Vendor::Radeon),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -20,6 +53,9 @@ pub(crate) struct GpuInfo {
     pub(crate) short_name: String,
     pub(crate) persistent: bool,
     reported_id: Option<String>,
+    // A menu selection may predate the first driver query and use the PnP ID.
+    pub(crate) system_id: Option<String>,
+    pub(crate) video_support: [bool; 3],
 }
 
 impl GpuInfo {
@@ -27,10 +63,7 @@ impl GpuInfo {
         let reported_id = reported_id.filter(|id| !id.trim().is_empty());
         let persistent = reported_id.is_some();
         let id = match reported_id.as_deref() {
-            Some(id) => match index {
-                GpuIndex::Nvidia(_) => format!("nvidia:{id}"),
-                GpuIndex::Radeon(_) => format!("radeon:{id}"),
-            },
+            Some(id) => device_id(index, id),
             None => session_id(index),
         };
         Self {
@@ -40,6 +73,8 @@ impl GpuInfo {
             short_name: index_label(index),
             persistent,
             reported_id,
+            system_id: None,
+            video_support: [false; 3],
         }
     }
 
@@ -59,8 +94,12 @@ impl GpuInfo {
         match selection {
             Selection::Auto => false,
             Selection::Index(index) => *index == self.index,
-            Selection::Device(id) => id == &self.id,
+            Selection::Device(id) => self.matches_id(id),
         }
+    }
+
+    pub(crate) fn matches_id(&self, id: &str) -> bool {
+        self.id == id || self.system_id.as_deref() == Some(id)
     }
 
     fn verify_identity(&self, current_id: Option<&str>) -> Result<(), String> {
@@ -75,6 +114,13 @@ impl GpuInfo {
             ));
         }
         Ok(())
+    }
+}
+
+fn device_id(index: GpuIndex, id: &str) -> String {
+    match index {
+        GpuIndex::Nvidia(_) => format!("nvidia:{id}"),
+        GpuIndex::Radeon(_) => format!("radeon:{id}"),
     }
 }
 
@@ -108,76 +154,171 @@ fn disambiguate_ids(devices: &mut [GpuInfo]) {
     }
 }
 
-pub(crate) enum Device<'a> {
-    Nvidia(nvml::Device<'a>),
-    Radeon(adlx::Device<'a>),
+pub(crate) enum Device {
+    Nvidia(nvml::Device),
+    Radeon(adlx::Device),
 }
 
+#[derive(Default)]
 pub(crate) struct Inventory {
-    nvml: Result<Nvml, nvml::Error>,
-    adlx: Result<Adlx, String>,
+    nvml: Option<Rc<Nvml>>,
+    adlx: Option<Rc<Adlx>>,
+    native: Vec<native::Adapter>,
     devices: Vec<GpuInfo>,
 }
 
 impl Inventory {
-    pub(crate) fn discover() -> Self {
-        let mut devices = Vec::new();
-        let nvml = Nvml::load().and_then(|nvml| {
-            for index in 0..nvml.device_count()? {
-                if let Ok(device) = nvml.device(index) {
-                    let gpu_index = GpuIndex::Nvidia(index);
-                    let name = device.name().unwrap_or_else(|_| index_label(gpu_index));
-                    devices.push(GpuInfo::new(gpu_index, name, device.uuid()));
-                }
+    pub(crate) fn for_panel() -> Self {
+        let mut inventory = Self::default();
+        let Some(native) = native::adapters() else {
+            // Keep the menu usable if Configuration Manager itself is unavailable.
+            for vendor in Vendor::ALL {
+                let _ = inventory.activate(vendor);
             }
-            Ok(nvml)
-        });
-        let adlx = Adlx::load();
-        if let Ok(adlx) = &adlx {
-            for index in 0..adlx.device_count() {
-                if let Ok(device) = adlx.device(index) {
-                    devices.push(GpuInfo::new(
-                        GpuIndex::Radeon(index),
-                        device.name().to_owned(),
-                        device.persistent_id().map(str::to_owned),
-                    ));
-                }
+            inventory.release_unused(&[]);
+            return inventory;
+        };
+        for vendor in Vendor::ALL {
+            for (i, adapter) in native.iter().filter(|a| a.vendor == vendor).enumerate() {
+                let index = match vendor {
+                    Vendor::Nvidia => GpuIndex::Nvidia(i as u32),
+                    Vendor::Radeon => GpuIndex::Radeon(i as u32),
+                };
+                inventory.devices.push(GpuInfo::new(
+                    index,
+                    adapter.name.clone(),
+                    Some(adapter.pnp.clone()),
+                ));
             }
         }
-        disambiguate_ids(&mut devices);
-        Self {
-            nvml,
-            adlx,
-            devices,
-        }
+        inventory.native = native;
+        inventory
     }
 
     pub(crate) fn devices(&self) -> &[GpuInfo] {
         &self.devices
     }
 
-    pub(crate) fn nvml(&self) -> Result<&Nvml, &nvml::Error> {
-        self.nvml.as_ref()
+    pub(crate) fn remember_video_support(&mut self, index: GpuIndex, support: [bool; 3]) {
+        if let Some(info) = self.devices.iter_mut().find(|d| d.index == index) {
+            info.video_support = support;
+        }
     }
 
-    pub(crate) fn adlx_error(&self) -> Option<&str> {
-        self.adlx.as_ref().err().map(String::as_str)
+    pub(crate) fn nvml(&self) -> Option<&Nvml> {
+        self.nvml.as_deref()
     }
 
-    pub(crate) fn open(&self, index: GpuIndex) -> Result<Device<'_>, String> {
+    pub(crate) fn activate(&mut self, vendor: Vendor) -> Result<(), String> {
+        let mut devices = Vec::new();
+        match vendor {
+            Vendor::Nvidia if self.nvml.is_none() => {
+                let driver = native::nvml_path(&self.native);
+                let nvml = Rc::new(Nvml::load(driver.as_deref()).map_err(|e| e.to_string())?);
+                for i in 0..nvml.device_count().map_err(|e| e.to_string())? {
+                    if let Ok(device) = nvml.device(i) {
+                        let index = GpuIndex::Nvidia(i);
+                        let name = device.name().unwrap_or_else(|_| index_label(index));
+                        let mut info = GpuInfo::new(index, name, device.uuid());
+                        self.bind_native(&mut info, |a| {
+                            a.bus
+                                .as_deref()
+                                .is_some_and(|bus| device.matches_pci_bus(bus))
+                        });
+                        devices.push(info);
+                    }
+                }
+                self.nvml = Some(nvml);
+            }
+            Vendor::Radeon if self.adlx.is_none() => {
+                let adlx = Rc::new(Adlx::load()?);
+                for i in 0..adlx.device_count() {
+                    if let Ok(device) = adlx.device(i) {
+                        let id = device.persistent_id();
+                        let mut info = GpuInfo::new(
+                            GpuIndex::Radeon(i),
+                            device.name().to_owned(),
+                            id.map(str::to_owned),
+                        );
+                        self.bind_native(&mut info, |a| {
+                            id == Some(&a.pnp)
+                                || id
+                                    .and_then(|s| s.strip_prefix("pci:"))
+                                    .is_some_and(|bus| a.bus.as_deref() == Some(bus))
+                        });
+                        devices.push(info);
+                    }
+                }
+                self.adlx = Some(adlx);
+            }
+            _ => return Ok(()),
+        }
+        if devices.is_empty() && self.devices.iter().any(|d| d.index.vendor() == vendor) {
+            // Keep native entries in the picker when a driver cannot open any device.
+            match vendor {
+                Vendor::Nvidia => self.nvml = None,
+                Vendor::Radeon => self.adlx = None,
+            }
+            return Err("o driver não retornou nenhuma GPU acessível".into());
+        }
+        // Some older drivers expose no bus query. A single, identically named
+        // adapter is unambiguous. Never infer an association from list position.
+        if let [device] = devices.as_mut_slice()
+            && device.system_id.is_none()
+        {
+            let mut adapters = self.native.iter().filter(|a| a.vendor == vendor);
+            if let Some(adapter) = adapters.next()
+                && adapters.next().is_none()
+                && adapter.name.eq_ignore_ascii_case(&device.name)
+            {
+                bind_system_id(device, adapter);
+            }
+        }
+        disambiguate_ids(&mut devices);
+        self.devices.retain(|d| d.index.vendor() != vendor);
+        self.devices.extend(devices);
+        self.devices
+            .sort_by_key(|d| matches!(d.index, GpuIndex::Radeon(_)));
+        Ok(())
+    }
+
+    fn bind_native(&self, info: &mut GpuInfo, matches: impl Fn(&native::Adapter) -> bool) {
+        // Windows and the vendor can enumerate identical cards in different orders.
+        let mut candidates = self
+            .native
+            .iter()
+            .filter(|a| a.vendor == info.index.vendor() && matches(a));
+        if let Some(adapter) = candidates.next()
+            && candidates.next().is_none()
+        {
+            bind_system_id(info, adapter);
+        }
+    }
+
+    pub(crate) fn release_unused(&mut self, active: &[GpuIndex]) {
+        if !active.iter().any(|i| i.vendor() == Vendor::Nvidia) {
+            self.nvml = None;
+        }
+        if !active.iter().any(|i| i.vendor() == Vendor::Radeon) {
+            self.adlx = None;
+        }
+    }
+
+    pub(crate) fn open(&self, index: GpuIndex) -> Result<Device, String> {
         let info = device_at_index(&self.devices, index)?;
         match index {
             GpuIndex::Nvidia(index) => {
                 let device = self
-                    .nvml()
-                    .map_err(ToString::to_string)?
+                    .nvml
+                    .as_ref()
+                    .ok_or("NVML inativa")?
                     .device(index)
                     .map_err(|error| error.to_string())?;
                 info.verify_identity(device.uuid().as_deref())?;
                 Ok(Device::Nvidia(device))
             }
             GpuIndex::Radeon(index) => {
-                let device = self.adlx.as_ref().map_err(Clone::clone)?.device(index)?;
+                let device = self.adlx.as_ref().ok_or("ADLX inativa")?.device(index)?;
                 info.verify_identity(device.persistent_id())?;
                 Ok(Device::Radeon(device))
             }
@@ -186,6 +327,16 @@ impl Inventory {
 
     pub(crate) fn resolve(&self, choice: &Selection) -> Result<Option<&GpuInfo>, String> {
         resolve_device(&self.devices, choice)
+    }
+}
+
+fn bind_system_id(info: &mut GpuInfo, adapter: &native::Adapter) {
+    let alias = device_id(info.index, &adapter.pnp);
+    if !info.persistent {
+        info.id = alias;
+        info.persistent = true;
+    } else if alias != info.id {
+        info.system_id = Some(alias);
     }
 }
 
@@ -213,7 +364,7 @@ fn resolve_device<'a>(
         Selection::Index(index) => device_at_index(devices, *index).map(Some),
         Selection::Device(id) => devices
             .iter()
-            .find(|device| device.persistent && device.id == *id)
+            .find(|device| device.persistent && device.matches_id(id))
             .map(Some)
             .ok_or_else(|| format!("GPU selecionada indisponível ({id})")),
     }
@@ -266,6 +417,24 @@ mod tests {
         ] {
             assert!(resolve_device(&devices, &choice).is_err());
         }
+    }
+
+    #[test]
+    fn pnp_choice_tracks_physical_identity_even_if_vendor_order_changes() {
+        let mut a = gpu(GpuIndex::Nvidia(1), "GPU-123");
+        let mut b = gpu(GpuIndex::Nvidia(0), "GPU-456");
+        a.system_id = Some("nvidia:pnp:slot-a".into());
+        b.system_id = Some("nvidia:pnp:slot-b".into());
+        let devices = [b, a];
+        for id in ["nvidia:pnp:slot-a", "nvidia:GPU-123"] {
+            let choice = Selection::Device(id.into());
+            assert_eq!(choice.vendor(), Some(Vendor::Nvidia));
+            let detected = resolve_device(&devices, &choice).unwrap().unwrap();
+            assert_eq!(detected.index, GpuIndex::Nvidia(1));
+            assert!(detected.matches_selection(&choice));
+            assert!(detected.verify_identity(Some("GPU-456")).is_err());
+        }
+        assert!(resolve_device(&devices, &Selection::Device("nvidia:pnp:removed".into())).is_err());
     }
 
     #[test]

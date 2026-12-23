@@ -1,0 +1,5 @@
+• O histórico em memória acompanha o período escolhido no menu. Ao reduzir o intervalo, o ARGOS descarta os dados mais antigos. Ao ampliá-lo, os gráficos se preenchem conforme chegam novas leituras.
+
+• O painel usa o Windows para listar as GPUs. Carrega a NVML da NVIDIA e a ADLX da AMD conforme a necessidade de monitoramento e libera a biblioteca quando a última GPU daquele fabricante deixa de ser monitorada.
+
+• Você pode alternar entre placas ou monitorar NVIDIA e Radeon ao mesmo tempo. As placas que continuam ativas mantêm o histórico durante a troca.

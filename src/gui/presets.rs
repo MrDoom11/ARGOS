@@ -165,7 +165,7 @@ impl Preset {
                 _ if gpu.has_sensor(id) => id,
                 _ => return None,
             };
-            if info.persistent {
+            if info.persistent && !gpu.preview {
                 app.board.gpu_sensor_slot(&info.id, base)
             } else {
                 Some(base)
@@ -389,9 +389,48 @@ mod tests {
     #[ignore = "requires a working NVIDIA and Radeon device"]
     fn presets_follow_the_first_monitored_gpu_and_its_video_engine() {
         let board = Board::new(board::INITIAL_SENSORS);
-        let monitor = Monitor::start(Vec::new(), 200, board.cpu_metrics()).unwrap();
+        let monitor = Monitor::start(
+            Vec::new(),
+            200,
+            board.cpu_metrics(),
+            board.gpu_history_mask(),
+        )
+        .unwrap();
         monitor.set_frame_target(FrameTarget::Off);
         let mut app = Window::new(monitor, board, 96, Source::PortableExact);
+        // Starting on a CPU-only layout must still offer a complete first
+        // preset. Bind its generic slots only once the driver has chosen a GPU.
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            app.refresh();
+            if app
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.gpus.first().is_some_and(|g| g.preview))
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "prévia automática indisponível");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(PRESETS[0].apply(&mut app));
+        assert!(app.board.contains(GPU_ACTIVITY_INDEX));
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            app.refresh();
+            if app.board.panels.iter().flatten().any(|&slot| {
+                app.board.gpu_sensor(slot).is_some_and(|(id, base)| {
+                    id.starts_with("nvidia:GPU-") && base == GPU_ACTIVITY_INDEX
+                })
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "o preset não identificou a GPU automática"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         for primary in [GpuIndex::Nvidia(0), GpuIndex::Radeon(0)] {
             app.monitor
                 .set_gpu_selections(vec![Selection::Index(primary)]);
@@ -402,7 +441,7 @@ mod tests {
                     .snapshot
                     .as_ref()
                     .and_then(|s| s.gpus.first())
-                    .is_some_and(|g| g.index == primary)
+                    .is_some_and(|g| !g.preview && g.index == primary)
                 {
                     break;
                 }

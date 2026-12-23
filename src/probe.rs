@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use crate::adlx;
 use crate::cli::{GpuIndex, Options};
-use crate::gpu::{self, Inventory, Selection};
+use crate::gpu::{self, Inventory, Selection, Vendor};
 use crate::nvml::Device;
 use crate::system;
 
@@ -10,33 +10,36 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     println!("ARGOS {} — sonda de telemetria", env!("CARGO_PKG_VERSION"));
     system::report();
 
-    let inventory = Inventory::discover();
-    println!("\nNVIDIA NVML");
-    let nvidia_count = match inventory.nvml() {
-        Ok(nvml) => {
+    let mut inventory = Inventory::default();
+    let mut available = false;
+    for vendor in Vendor::ALL {
+        if options.gpu.is_some_and(|index| index.vendor() != vendor) {
+            continue;
+        }
+        let (title, api) = match vendor {
+            Vendor::Nvidia => ("NVIDIA NVML", "NVML"),
+            Vendor::Radeon => ("AMD ADLX", "ADLX"),
+        };
+        println!("\n{title}");
+        if let Err(error) = inventory.activate(vendor) {
+            println!("  {api}: indisponível ({error})");
+            continue;
+        }
+        available = true;
+        if vendor == Vendor::Nvidia
+            && let Some(nvml) = inventory.nvml()
+        {
             print_value("Driver NVIDIA", nvml.driver_version());
             print_value("Versão da NVML", nvml.library_version());
-            let count = nvml.device_count();
-            let enumerated = count.as_ref().copied().unwrap_or(0);
-            print_value("GPUs enumeradas pela NVML", count);
-            enumerated
+            print_value("GPUs enumeradas pela NVML", nvml.device_count());
+        } else {
+            let count = inventory
+                .devices()
+                .iter()
+                .filter(|d| d.index.vendor() == vendor)
+                .count();
+            println!("  GPUs enumeradas pela ADLX: {count}");
         }
-        Err(error) => {
-            println!("  NVML: indisponível ({error})");
-            0
-        }
-    };
-
-    println!("\nAMD ADLX");
-    if let Some(error) = inventory.adlx_error() {
-        println!("  ADLX: indisponível ({error})");
-    } else {
-        let count = inventory
-            .devices()
-            .iter()
-            .filter(|device| matches!(device.index, GpuIndex::Radeon(_)))
-            .count();
-        println!("  GPUs enumeradas pela ADLX: {count}");
     }
 
     let devices = match options.gpu {
@@ -45,8 +48,8 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             .map_or(&[][..], std::slice::from_ref),
         None => inventory.devices(),
     };
-    if devices.is_empty() && nvidia_count == 0 {
-        if inventory.nvml().is_err() && inventory.adlx_error().is_some() {
+    if devices.is_empty() {
+        if !available {
             return Err("não foi possível consultar GPUs pela NVML ou pela ADLX".into());
         }
         println!("  Nenhuma GPU compatível encontrada.");
@@ -80,7 +83,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     }
 }
 
-fn report_baseline(device: &Device<'_>) {
+fn report_baseline(device: &Device) {
     print_value("Modelo", device.name());
     print_value("Modo do driver", device.driver_model());
     print_value(
@@ -142,7 +145,7 @@ fn report_baseline(device: &Device<'_>) {
     }
 }
 
-fn report_radeon(device: &adlx::Device<'_>) {
+fn report_radeon(device: &adlx::Device) {
     println!("  Modelo: {}", device.name());
     let total = device.total_vram_mib();
     print_adlx_value("VRAM total", total, "MiB", 1);
@@ -185,7 +188,7 @@ fn print_adlx_value(label: &str, value: Option<f64>, unit: &str, precision: usiz
     );
 }
 
-fn report_gpm(device: &Device<'_>, options: &Options) {
+fn report_gpm(device: &Device, options: &Options) {
     match device.gpm_supported() {
         Ok(true) => println!("  GPM: suporte informado pelo driver."),
         Ok(false) => {
