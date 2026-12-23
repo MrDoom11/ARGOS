@@ -95,8 +95,8 @@ Na primeira abertura, o guia rápido apresenta os controles. Se houver um segund
 | Mover ou redimensionar a janela | Abra **Janela → Mover janela** e arraste o painel. Arraste as bordas para redimensionar. No modo normal, é possível encaixar a janela com o FancyZones do PowerToys. |
 | Manter o painel visível | Ative **Janela → Sempre no topo** para manter o ARGOS acima das janelas comuns. A opção fica salva e volta a valer ao sair do modo dropdown. |
 | Ajustar tema, opacidade e cores | Abra **Aparência**. Com opacidade abaixo de 100%, use a faixa superior de 10 pixels para acessar o menu. Fora do modo de edição, a barra de rolagem continua interativa e os demais cliques passam para o aplicativo de baixo. |
-| Mudar o período visível | Em **Histórico** (`F3`), escolha 30 s, 1 min, 2 min ou 5 min. |
-| Alterar a cadência de leitura | Em **Coleta**, escolha 100, 200, 500 ou 1.000 ms. O painel preserva até cinco minutos de histórico. O GPM da NVIDIA exige no mínimo 101 ms. |
+| Definir o histórico | Em **Histórico** (`F3`), escolha 30 s, 1 min, 2 min ou 5 min. O painel mantém na RAM apenas as amostras desse período. Reduzir o período descarta as leituras mais antigas. Ao ampliá-lo, o gráfico se completa com as próximas coletas. |
+| Alterar a cadência de leitura | Em **Coleta**, escolha 100, 200, 500 ou 1.000 ms. O GPM da NVIDIA exige no mínimo 101 ms. |
 
 A coleta continua enquanto a janela estiver minimizada. Para mostrar o painel outra vez, clique no ícone do ARGOS perto do relógio. As preferências de gráficos, aparência e posição da janela ficam em `%LOCALAPPDATA%\ARGOS\dashboard-multi.cfg`. Layouts da versão 0.2.x podem ser reaproveitados na primeira abertura.
 
@@ -177,6 +177,8 @@ O intervalo do painel define a frequência solicitada de coleta. O tempo da cons
 
 <details>
 <summary>Detalhes dos sensores de GPU, rede e armazenamento</summary>
+
+O painel lista as placas detectadas pelo Windows. Em **Sensores → GPUs monitoradas**, a seleção automática usa a primeira placa compatível, com preferência pela NVIDIA. Sem sensores de GPU em nenhuma página da grade, a seleção automática dispensa as duas bibliotecas. Uma seleção manual mantém as placas escolhidas em coleta, inclusive ao mudar de página. Ao retirar a última placa de um fabricante do monitoramento, o ARGOS encerra a sessão desse driver e preserva as leituras das demais placas.
 
 - **NVIDIA e AMD Radeon.** O ARGOS usa NVML e ADLX dos respectivos drivers. Na Radeon, lê as métricas atuais diretamente e mantém o histórico no próprio ARGOS. Em Radeon, o painel mostra **RAM compartilhada da GPU** em um gráfico próprio e usa os contadores do Windows para os motores de vídeo, inclusive quando codificação e decodificação compartilham um motor. O Windows pode expor esses contadores apenas depois que um aplicativo começar a usá-los. [NVIDIA NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html) · [AMD ADLX](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/performance-monitoring/iadlxgpumetrics/) · [Motores de GPU no Windows](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ne-d3dkmdt-dxgk_engine_type)
 - **Ping do aplicativo.** Em **Sensores → Rede → Ping**, o ARGOS acompanha o aplicativo definido no menu de FPS ou segue o aplicativo em foco. A descoberta do destino por ETW pode exigir privilégios de administrador. A coleta segue o intervalo do painel e usa o RTT fornecido pelo Windows para TCP ou uma sonda ICMP para o IP observado no tráfego UDP. Quando o Windows não registra uma nova medição de RTT TCP, o gráfico deixa uma lacuna. O IP mostrado pode ser de um jogador, relay ou servidor. O menu **Rede** mostra o destino, o método e o motivo de indisponibilidade. [RTT do TCP no Windows](https://learn.microsoft.com/en-us/windows/win32/api/tcpestats/ns-tcpestats-tcp_estats_path_rod_v0) · [Sondagem ICMP](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/)

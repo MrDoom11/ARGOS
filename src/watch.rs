@@ -15,16 +15,16 @@ use crate::cpu_sensor::CpuSensor;
 use crate::frames::{self, FrameSampler, FrameTarget};
 use crate::game_network;
 use crate::game_network::custom_ping;
-use crate::gpu::{self, GpuInfo, Inventory, Selection};
+use crate::gpu::{self, GpuInfo, Inventory, Selection, Vendor};
 use crate::gpu_video;
 use crate::network::{self, Interface};
 use crate::nvml::{Device as NvmlDevice, Error as NvmlError, GPM_METRICS, GpmSampler};
 use crate::storage;
 use crate::storage_worker;
 use crate::system::{self, SystemSampler};
-use crate::telemetry::{Cadence, History};
+use crate::telemetry::{Cadence, History, HistoryWindow};
 
-const HISTORY_WINDOW: Duration = Duration::from_secs(300);
+const MAX_HISTORY_WINDOW: Duration = Duration::from_secs(300);
 pub(crate) const GUI_INTERVALS_MS: [u32; 4] = [100, 200, 500, 1000];
 const FASTEST_GUI_INTERVAL: Duration = Duration::from_millis(GUI_INTERVALS_MS[0] as u64);
 const GPM_MIN_INTERVAL: Duration = Duration::from_millis(101);
@@ -313,7 +313,7 @@ const FALLBACK_AXES: AxisLimits = AxisLimits {
 };
 
 impl AxisLimits {
-    fn detect(device: Option<&GpuSource<'_>>) -> Self {
+    fn detect(device: Option<&GpuSource>) -> Self {
         let mut limits = FALLBACK_AXES;
         let ram = system::memory_usage()
             .ok()
@@ -397,6 +397,7 @@ pub(crate) enum Reading {
     Failed,
 }
 
+#[derive(Clone)]
 pub(crate) struct MetricSnapshot {
     // A live, batched source can confirm the last value without adding a
     // sample. Only the legend may use this time, never the trace or statistics.
@@ -420,6 +421,7 @@ pub(crate) struct MetricPoint {
     pub(crate) interval: Duration,
 }
 
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     pub(crate) at: Instant,
     pub(crate) notice: String,
@@ -441,14 +443,44 @@ pub(crate) struct Snapshot {
     pub(crate) storage: Arc<[StorageSnapshot]>,
 }
 
+impl Snapshot {
+    /// Clip the last painted frame immediately, without waiting for a new
+    /// sample or blanking the dashboard between two menu commands.
+    pub(crate) fn retain_window(&mut self, now: Instant, window: HistoryWindow) {
+        for metric in self
+            .metrics
+            .iter_mut()
+            .chain(self.gpus.iter_mut().flat_map(|gpu| &mut gpu.metrics))
+            .chain(&mut self.custom_ping_metrics)
+            .chain(self.custom_quality.iter_mut().flatten())
+            .chain(
+                Arc::make_mut(&mut self.storage)
+                    .iter_mut()
+                    .flat_map(|disk| &mut disk.metrics),
+            )
+        {
+            let expired = metric
+                .points
+                .partition_point(|point| !window.contains(now, point.at));
+            if expired != 0 {
+                metric.points.drain(..expired);
+                metric.points.shrink_to_fit();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct StorageSnapshot {
     pub(crate) id: String,
     pub(crate) label: Arc<str>,
     pub(crate) metrics: Vec<MetricSnapshot>,
 }
 
+#[derive(Clone)]
 pub(crate) struct GpuSnapshot {
     pub(crate) index: GpuIndex,
+    pub(crate) preview: bool,
     pub(crate) metrics: Vec<MetricSnapshot>,
     gpu_video_support: [bool; GPU_VIDEO_SENSORS.len()],
     pub(crate) gpu_video_status: Option<&'static str>,
@@ -505,8 +537,13 @@ impl CpuMetrics {
     }
 }
 
+struct Publication {
+    window: HistoryWindow,
+    latest: Option<Arc<Snapshot>>,
+}
+
 struct WindowFeed {
-    latest: Mutex<Option<Arc<Snapshot>>>,
+    publication: Mutex<Publication>,
     requested: AtomicBool,
     interval_ms: AtomicU32,
     gpu_history_mask: AtomicU32,
@@ -558,11 +595,13 @@ impl Monitor {
         gpus: Vec<Selection>,
         interval_ms: u32,
         cpu_metrics: CpuMetrics,
+        gpu_history_mask: u32,
     ) -> Result<Self, String> {
         if !GUI_INTERVALS_MS.contains(&interval_ms) {
             return Err(format!("intervalo de coleta inválido: {interval_ms} ms"));
         }
         let mut monitor = Self::idle(gpus, interval_ms, cpu_metrics);
+        monitor.set_gpu_history_mask(gpu_history_mask);
         let worker_feed = Arc::clone(&monitor.feed);
         let stop = Arc::clone(&monitor.stopped);
         let interval = Duration::from_millis(u64::from(interval_ms));
@@ -585,7 +624,10 @@ impl Monitor {
 
     pub(crate) fn idle(gpus: Vec<Selection>, interval_ms: u32, cpu_metrics: CpuMetrics) -> Self {
         let feed = Arc::new(WindowFeed {
-            latest: Mutex::new(None),
+            publication: Mutex::new(Publication {
+                window: HistoryWindow::new(MAX_HISTORY_WINDOW),
+                latest: None,
+            }),
             requested: AtomicBool::new(true),
             interval_ms: AtomicU32::new(interval_ms),
             gpu_history_mask: AtomicU32::new(u32::MAX),
@@ -630,11 +672,14 @@ impl Monitor {
     }
 
     pub(crate) fn set_gpu_history_mask(&self, mask: u32) {
-        self.feed.gpu_history_mask.store(mask, Ordering::Relaxed);
+        if self.feed.gpu_history_mask.swap(mask, Ordering::Relaxed) != mask {
+            self.feed.requested.store(true, Ordering::Relaxed);
+            self.wake();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
-        let current = self.feed.latest.lock().ok()?.clone();
+        let current = self.latest_snapshot();
         if !self.feed.requested.swap(true, Ordering::Relaxed) {
             self.wake();
         }
@@ -642,7 +687,32 @@ impl Monitor {
     }
 
     pub(crate) fn latest_snapshot(&self) -> Option<Arc<Snapshot>> {
-        self.feed.latest.lock().ok()?.clone()
+        self.feed.publication.lock().ok()?.latest.clone()
+    }
+
+    pub(crate) fn discard_idle_snapshot(&self, now: Instant) {
+        // Allow a recently prefetched dropdown frame to reach the display.
+        if let Ok(mut publication) = self.feed.publication.try_lock()
+            && publication.latest.as_ref().is_some_and(|snapshot| {
+                now.saturating_duration_since(snapshot.at) >= Duration::from_secs(1)
+            })
+        {
+            let previous = publication.latest.take();
+            drop(publication);
+            drop(previous);
+        }
+    }
+
+    pub(crate) fn set_history_window(&self, now: Instant, duration: Duration) -> HistoryWindow {
+        let mut publication = self.feed.publication.lock().expect("histórico do painel");
+        publication.window.resize(now, duration);
+        let window = publication.window;
+        let previous = publication.latest.take();
+        drop(publication);
+        self.feed.requested.store(true, Ordering::Relaxed);
+        self.wake();
+        drop(previous);
+        window
     }
 
     pub(crate) fn gpu_selections(&self) -> Vec<Selection> {
@@ -778,7 +848,6 @@ impl<const N: usize> From<[Reading; N]> for Frame<N> {
 struct Group<const N: usize> {
     cadence: Cadence,
     history: History<StoredFrame<N>>,
-    capacity: usize,
 }
 
 struct SeriesSelection<'a, const N: usize> {
@@ -797,11 +866,9 @@ impl<const N: usize> Group<N> {
     }
 
     fn new(start: Instant, interval: Duration, fastest: Duration) -> Self {
-        let capacity = HISTORY_WINDOW.as_millis().div_ceil(fastest.as_millis()) as usize;
         Self {
             cadence: Cadence::new(start, interval),
-            history: History::new(HISTORY_WINDOW, capacity),
-            capacity,
+            history: History::new(MAX_HISTORY_WINDOW, fastest),
         }
     }
 
@@ -855,7 +922,7 @@ impl<const N: usize> Group<N> {
         HistorySummary {
             name,
             count: self.history.len(),
-            capacity: self.capacity,
+            capacity: self.history.capacity(),
             gaps,
             span,
             device,
@@ -895,6 +962,55 @@ struct DashboardReadings {
     network: Option<NetworkMonitor>,
     storage: Option<StorageMonitor>,
     apps: apps::Monitor,
+}
+
+impl DashboardReadings {
+    // Run after polling, before publishing. This covers newly discovered devices,
+    // delayed batches and inactive series even while the panel is hidden.
+    fn retain_history(
+        &mut self,
+        now: Instant,
+        window: HistoryWindow,
+        system: &mut Group<{ SYSTEM_SENSORS.len() }>,
+        gpus: &mut [GpuMonitor],
+    ) -> bool {
+        let mut changed = system.history.retain_window(now, window);
+        for gpu in gpus {
+            changed |= gpu.group.history.retain_window(now, window);
+            if let Some(gpm) = &mut gpu.gpm {
+                changed |= gpm.history.retain_window(now, window);
+            }
+            if let Some(video) = &mut gpu.video {
+                changed |= video.group.history.retain_window(now, window);
+            }
+        }
+        if let Some(cpu) = &mut self.cpu {
+            changed |= cpu.group.history.retain_window(now, window);
+        }
+        if let Some(frames) = &mut self.frames {
+            changed |= frames.group.history.retain_window(now, window);
+        }
+        if let Some(network) = &mut self.network {
+            changed |= network.group.history.retain_window(now, window);
+        }
+        if let Some(latency) = &mut self.game_latency {
+            changed |= latency.history.retain_window(now, window);
+        }
+        if let Some(ping) = &mut self.custom_ping {
+            for series in &mut ping.series {
+                changed |= series.history.retain_window(now, window);
+            }
+        }
+        if let Some(storage) = &mut self.storage {
+            for history in storage.history.values_mut() {
+                if history.retain_window(now, window) {
+                    storage.latest.take();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
 
 struct StorageFrame {
@@ -975,12 +1091,7 @@ impl StorageMonitor {
                 });
                 self.history
                     .entry(observation.id)
-                    .or_insert_with(|| {
-                        let capacity = HISTORY_WINDOW
-                            .as_millis()
-                            .div_ceil(FASTEST_GUI_INTERVAL.as_millis());
-                        History::new(HISTORY_WINDOW, capacity as usize)
-                    })
+                    .or_insert_with(|| History::new(MAX_HISTORY_WINDOW, FASTEST_GUI_INTERVAL))
                     .push(
                         batch.at,
                         StorageFrame {
@@ -1011,7 +1122,7 @@ impl StorageMonitor {
                     })
                     .collect();
                 if let Some(history) = self.history.get(id) {
-                    let samples = history.within(at, HISTORY_WINDOW);
+                    let samples = history.within(at);
                     let count = samples.len();
                     for (captured, frame) in samples {
                         for (metric, reading) in metrics.iter_mut().zip(&frame.values) {
@@ -1318,6 +1429,11 @@ struct PingHistory {
 }
 
 impl PingHistory {
+    fn retain_window(&mut self, now: Instant, window: HistoryWindow) -> bool {
+        let changed = self.group.history.retain_window(now, window);
+        self.quality.history.retain_window(now, window) || changed
+    }
+
     fn new(at: Instant, interval: Duration) -> Self {
         Self {
             // Each measured point can also carry a separator before it.
@@ -1465,12 +1581,12 @@ impl CustomPingMonitor {
     }
 }
 
-enum GpuSource<'a> {
-    Nvidia(NvmlDevice<'a>),
-    Radeon(adlx::Sampler<'a>),
+enum GpuSource {
+    Nvidia(NvmlDevice),
+    Radeon(adlx::Sampler),
 }
 
-impl GpuSource<'_> {
+impl GpuSource {
     fn label(&self) -> &'static str {
         match self {
             Self::Nvidia(_) => GPU,
@@ -1489,13 +1605,13 @@ impl GpuSource<'_> {
     }
 }
 
-struct GpuMonitor<'a> {
+struct GpuMonitor {
     index: GpuIndex,
     label: Arc<str>,
-    source: GpuSource<'a>,
+    source: GpuSource,
     group: Group<{ GPU_SENSORS.len() }>,
     gpm: Option<Group<GPM_COUNT>>,
-    gpm_source: GpmSource<'a>,
+    gpm_source: GpmSource,
     video: Option<VideoMonitor>,
     limits: AxisLimits,
 }
@@ -1541,9 +1657,17 @@ impl VideoMonitor {
     }
 }
 
-impl<'a> GpuMonitor<'a> {
+impl GpuMonitor {
+    fn video_support(&self) -> [bool; GPU_VIDEO_SENSORS.len()] {
+        let source = self.video.as_ref().and_then(|v| v.source.as_ref());
+        source.map_or([false; GPU_VIDEO_SENSORS.len()], |source| {
+            let support = source.support();
+            [support.encode, support.decode, support.codec]
+        })
+    }
+
     fn open(
-        inventory: &'a Inventory,
+        inventory: &Inventory,
         device: &GpuInfo,
         options: &WatchOptions,
         gui: bool,
@@ -1787,7 +1911,14 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         Sink::Console(sender) => (Some(sender), None),
         Sink::Window(latest) => (None, Some(latest)),
     };
-    let inventory = Inventory::discover();
+    let mut inventory = if window.is_some() {
+        Inventory::for_panel()
+    } else {
+        Inventory::default()
+    };
+    let gpu_history_mask = window.map_or(u32::MAX, |feed| {
+        feed.gpu_history_mask.load(Ordering::Relaxed)
+    });
     let selections = window.map_or_else(
         || options.gpus.iter().copied().map(Selection::Index).collect(),
         |feed| feed.gpu_selections(),
@@ -1795,10 +1926,11 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
     let mut gpus = Vec::new();
     let mut notice = reconcile_gpus(
         &mut gpus,
-        &inventory,
+        &mut inventory,
         &selections,
         &options,
         window.is_some(),
+        gpu_history_mask,
     );
     if console.is_some() && !selections.is_empty() && gpus.is_empty() {
         return Err(notice);
@@ -1825,6 +1957,7 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
     let mut system_source = SystemSampler::default();
     let mut whea = crate::whea::Counter::default();
     let mut dashboard = DashboardReadings {
+        gpu_history_mask,
         gpu_devices: Arc::from(inventory.devices()),
         gpu_selections: selections,
         cpu: window
@@ -1838,11 +1971,22 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
     let mut snapshot_due = start;
     let mut last_snapshot = start;
     let mut snapshot_pending = true;
+    let mut history_window = HistoryWindow::new(MAX_HISTORY_WINDOW);
 
     while !stopped.load(Ordering::Relaxed) && end.is_none_or(|end| Instant::now() < end) {
         let diagnostics = window.map_or(7, |feed| feed.diagnostics.load(Ordering::Relaxed));
         if let Some(feed) = window {
+            let selected = feed.publication.lock().expect("histórico do painel").window;
+            if history_window != selected {
+                // Expand before the next push so it cannot evict a still valid
+                // point using the previous, shorter window.
+                history_window = selected;
+                snapshot_due = Instant::now();
+                dashboard.retain_history(snapshot_due, history_window, &mut system, &mut gpus);
+                snapshot_pending = true;
+            }
             let mask = feed.gpu_history_mask.load(Ordering::Relaxed);
+            let automatic_changed = (dashboard.gpu_history_mask == 0) != (mask == 0);
             if dashboard.gpu_history_mask != mask {
                 dashboard.gpu_history_mask = mask;
                 snapshot_pending = true;
@@ -1883,8 +2027,15 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                 snapshot_pending = true;
             }
             let selected = feed.gpu_selections();
-            if dashboard.gpu_selections != selected {
-                notice = reconcile_gpus(&mut gpus, &inventory, &selected, &options, true);
+            if dashboard.gpu_selections != selected || (selected.is_empty() && automatic_changed) {
+                // A dormant Radeon can still offer video counters seen earlier.
+                for gpu in &gpus {
+                    if gpu.video.is_some() {
+                        inventory.remember_video_support(gpu.index, gpu.video_support());
+                    }
+                }
+                notice = reconcile_gpus(&mut gpus, &mut inventory, &selected, &options, true, mask);
+                dashboard.gpu_devices = Arc::from(inventory.devices());
                 dashboard.gpu_selections = selected;
                 snapshot_pending = true;
             }
@@ -2046,30 +2197,34 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         if let Some(end) = end {
             next = next.min(end);
         }
-        if let Some(feed) =
-            window.filter(|feed| snapshot_pending && feed.requested.load(Ordering::Relaxed))
-        {
+        if let Some(feed) = window {
             let now = Instant::now();
-            if now >= snapshot_due {
-                feed.requested.store(false, Ordering::Relaxed);
-                let snapshot =
-                    build_snapshot(now, &notice, &system, &gpus, &dashboard, &base_limits);
-                // O custo de copiar as séries e descartar a cópia anterior fica fora da trava.
-                let previous = feed
-                    .latest
-                    .try_lock()
-                    .ok()
-                    .map(|mut published| published.replace(snapshot));
-                snapshot_pending = previous.is_none();
-                drop(previous);
-                last_snapshot = now;
-                snapshot_due = now + SNAPSHOT_INTERVAL;
-                if snapshot_pending {
-                    feed.requested.store(true, Ordering::Relaxed);
+            snapshot_pending |=
+                dashboard.retain_history(now, history_window, &mut system, &mut gpus);
+            if snapshot_pending && feed.requested.load(Ordering::Relaxed) {
+                if now >= snapshot_due {
+                    feed.requested.store(false, Ordering::Relaxed);
+                    let snapshot =
+                        build_snapshot(now, &notice, &system, &gpus, &dashboard, &base_limits);
+                    // O custo de copiar as séries e descartar a cópia anterior fica fora da trava.
+                    let previous = feed
+                        .publication
+                        .try_lock()
+                        .ok()
+                        // A window change during the copy invalidates this snapshot.
+                        .filter(|published| published.window == history_window)
+                        .map(|mut published| published.latest.replace(snapshot));
+                    snapshot_pending = previous.is_none();
+                    drop(previous);
+                    last_snapshot = now;
+                    snapshot_due = now + SNAPSHOT_INTERVAL;
+                    if snapshot_pending {
+                        feed.requested.store(true, Ordering::Relaxed);
+                        next = next.min(snapshot_due);
+                    }
+                } else {
                     next = next.min(snapshot_due);
                 }
-            } else {
-                next = next.min(snapshot_due);
             }
         }
         thread::park_timeout(next.saturating_duration_since(Instant::now()));
@@ -2105,7 +2260,7 @@ fn build_snapshot(
     at: Instant,
     notice: &str,
     system: &Group<{ SYSTEM_SENSORS.len() }>,
-    gpus: &[GpuMonitor<'_>],
+    gpus: &[GpuMonitor],
     dashboard: &DashboardReadings,
     base_limits: &AxisLimits,
 ) -> Arc<Snapshot> {
@@ -2327,6 +2482,35 @@ fn build_snapshot(
             interval: metric.interval,
         });
     }
+    let mut gpu_snapshots: Vec<_> = gpus
+        .iter()
+        .map(|gpu| gpu_snapshot(at, gpu, interval, base_limits, dashboard.gpu_history_mask))
+        .collect();
+    // The automatic picker and presets need sensor names even on a CPU-only board.
+    // Reuse the empty metric definitions; no driver handles or samples are retained.
+    if dashboard.gpu_selections.is_empty()
+        && dashboard.gpu_history_mask == 0
+        && let Some(info) = dashboard.gpu_devices.first()
+    {
+        let mut definitions = metrics[..CPU_USAGE_INDEX].to_vec();
+        for metric in &mut definitions[GPU_VIDEO_START..] {
+            metric.points.clear();
+        }
+        if matches!(info.index, GpuIndex::Radeon(_)) {
+            for metric in &mut definitions[..GPU_SENSORS.len()] {
+                metric.source = RADEON;
+            }
+        }
+        gpu_snapshots.push(GpuSnapshot {
+            index: info.index,
+            preview: true,
+            metrics: definitions,
+            gpu_video_support: info.video_support,
+            gpu_video_status: (matches!(info.index, GpuIndex::Radeon(_))
+                && !info.video_support.contains(&true))
+            .then_some("Ative um sensor da Radeon para detectar os motores de vídeo"),
+        });
+    }
     Arc::new(Snapshot {
         custom_quality,
         at,
@@ -2334,10 +2518,7 @@ fn build_snapshot(
         metrics,
         gpu_devices: Arc::clone(&dashboard.gpu_devices),
         gpu_selections: dashboard.gpu_selections.clone(),
-        gpus: gpus
-            .iter()
-            .map(|gpu| gpu_snapshot(at, gpu, interval, base_limits, dashboard.gpu_history_mask))
-            .collect(),
+        gpus: gpu_snapshots,
         frame_target: dashboard.frame_target,
         frame_status: frames.and_then(|frames| frames.status).or_else(|| {
             (frames.is_none() && dashboard.frame_target == FrameTarget::Foreground)
@@ -2379,17 +2560,14 @@ fn expand_axis_to_peak(metric: &mut MetricSnapshot) {
 
 fn gpu_snapshot(
     at: Instant,
-    gpu: &GpuMonitor<'_>,
+    gpu: &GpuMonitor,
     interval: Duration,
     base_limits: &AxisLimits,
     mask: u32,
 ) -> GpuSnapshot {
     let video = gpu.video.as_ref();
     let video_source = video.and_then(|video| video.source.as_ref());
-    let gpu_video_support = video_source.map_or([false; GPU_VIDEO_SENSORS.len()], |source| {
-        let support = source.support();
-        [support.encode, support.decode, support.codec]
-    });
+    let gpu_video_support = gpu.video_support();
     let gpu_video_status = video.and_then(|_| match video_source {
         None => Some("Contadores de vídeo Radeon indisponíveis"),
         Some(_) if !gpu_video_support.contains(&true) => {
@@ -2399,6 +2577,7 @@ fn gpu_snapshot(
     });
     GpuSnapshot {
         index: gpu.index,
+        preview: false,
         metrics: gpu_metrics(at, Some(gpu), interval, base_limits, mask),
         gpu_video_support,
         gpu_video_status,
@@ -2407,7 +2586,7 @@ fn gpu_snapshot(
 
 fn gpu_metrics(
     at: Instant,
-    gpu: Option<&GpuMonitor<'_>>,
+    gpu: Option<&GpuMonitor>,
     interval: Duration,
     base_limits: &AxisLimits,
     mask: u32,
@@ -2494,14 +2673,12 @@ fn append_metrics<const N: usize>(
     let Some(selection) = selection.filter(|s| s.mask != 0) else {
         return;
     };
-    let samples = selection.group.history.within(now, HISTORY_WINDOW);
+    let samples = selection.group.history.within(now);
     for (index, metric) in metrics[start..].iter_mut().enumerate() {
         if selection.mask & (1 << index) != 0 {
             // Discrete states and the WHEA counter never draw curves.
             if matches!(metric.unit, "" | " eventos") {
-                if let Some((at, sample)) = selection.group.history.iter().next_back()
-                    && now.saturating_duration_since(at) < HISTORY_WINDOW
-                {
+                if let Some((at, sample)) = samples.clone().next_back() {
                     metric.points.push(MetricPoint {
                         at,
                         reading: sample.frame.values[index],
@@ -2521,50 +2698,77 @@ fn append_metrics<const N: usize>(
     }
 }
 
-fn reconcile_gpus<'a>(
-    gpus: &mut Vec<GpuMonitor<'a>>,
-    inventory: &'a Inventory,
+fn reconcile_gpus(
+    gpus: &mut Vec<GpuMonitor>,
+    inventory: &mut Inventory,
     selections: &[Selection],
     options: &WatchOptions,
     gui: bool,
+    mask: u32,
 ) -> String {
     let mut errors = Vec::new();
     let automatic = selections.is_empty();
-    let candidates: Vec<_> = if automatic {
-        inventory.devices().iter().collect()
-    } else {
-        selections
-            .iter()
-            .filter_map(|selection| match inventory.resolve(selection) {
-                Ok(device) => device,
-                Err(error) => {
-                    errors.push(error);
-                    None
-                }
-            })
-            .collect()
-    };
-    gpus.retain(|gpu| candidates.iter().any(|device| device.index == gpu.index));
+    if automatic && mask == 0 {
+        gpus.clear();
+        inventory.release_unused(&[]);
+        return "Nenhum sensor de GPU na grade.".into();
+    }
     let mut active = Vec::new();
-    for device in candidates {
+    let mut select = |inventory: &Inventory, device: &GpuInfo, errors: &mut Vec<String>| {
         if active.contains(&device.index) {
-            continue;
+            return true;
         }
         if !gpus.iter().any(|gpu| gpu.index == device.index) {
             match GpuMonitor::open(inventory, device, options, gui) {
                 Ok(gpu) => gpus.push(gpu),
                 Err(error) => {
                     errors.push(format!("{} · {error}", device.label()));
-                    continue;
+                    return false;
                 }
             }
         }
         active.push(device.index);
-        if automatic {
-            break;
+        true
+    };
+    if automatic {
+        for vendor in Vendor::ALL {
+            if gui
+                && !inventory
+                    .devices()
+                    .iter()
+                    .any(|d| d.index.vendor() == vendor)
+            {
+                continue;
+            }
+            if inventory.activate(vendor).is_ok()
+                && inventory
+                    .devices()
+                    .iter()
+                    .filter(|d| d.index.vendor() == vendor)
+                    .any(|d| select(inventory, d, &mut errors))
+            {
+                break;
+            }
+        }
+    } else {
+        for selection in selections {
+            if let Some(vendor) = selection.vendor()
+                && let Err(error) = inventory.activate(vendor)
+            {
+                errors.push(error);
+                continue;
+            }
+            match inventory.resolve(selection) {
+                Ok(Some(device)) => {
+                    select(inventory, device, &mut errors);
+                }
+                Ok(None) => {}
+                Err(error) => errors.push(error),
+            }
         }
     }
     gpus.retain(|gpu| active.contains(&gpu.index));
+    inventory.release_unused(&active);
     gpus.sort_by_key(|gpu| active.iter().position(|&index| index == gpu.index));
     let labels = gpus
         .iter()
@@ -2597,7 +2801,7 @@ fn gpu_limit(masks: Option<(u64, u64)>, reasons: u64) -> Reading {
     }
 }
 
-fn read_gpu(device: &NvmlDevice<'_>, mask: u32) -> [Reading; GPU_SENSORS.len()] {
+fn read_gpu(device: &NvmlDevice, mask: u32) -> [Reading; GPU_SENSORS.len()] {
     let limits = if mask & (3 << GPU_LIMIT_START) != 0 {
         device.clock_limits().ok()
     } else {
@@ -2699,14 +2903,14 @@ fn nvml_value(result: Result<f64, NvmlError>) -> Reading {
     }
 }
 
-enum GpmSource<'a> {
+enum GpmSource {
     Discover,
-    Active(GpmSampler<'a>),
+    Active(GpmSampler),
     Unavailable,
 }
 
-impl<'a> GpmSource<'a> {
-    fn read(&mut self, device: &NvmlDevice<'a>, interval: Duration) -> Frame<GPM_COUNT> {
+impl GpmSource {
+    fn read(&mut self, device: &NvmlDevice, interval: Duration) -> Frame<GPM_COUNT> {
         if matches!(self, Self::Discover) {
             match device.gpm_supported() {
                 Ok(true) => match device.gpm_sampler() {
@@ -3244,7 +3448,7 @@ mod tests {
     fn switching_gpu_curves_recovers_retained_samples_without_copying_unused_series() {
         let start = Instant::now();
         let interval = FASTEST_GUI_INTERVAL;
-        let n = (HISTORY_WINDOW.as_millis() / interval.as_millis()) as u32;
+        let n = (MAX_HISTORY_WINDOW.as_millis() / interval.as_millis()) as u32;
         let mut group = Group::new(start, interval, interval);
         for i in 0..n {
             group.history.push(
@@ -3339,9 +3543,79 @@ mod tests {
     }
 
     #[test]
+    fn window_change_expires_idle_series_and_invalidates_the_disk_cache() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(200);
+        let now = start + Duration::from_secs(30);
+        let mut system = Group::new(start, interval, FASTEST_GUI_INTERVAL);
+        let mut ping = PingHistory::new(start, interval);
+        let mut disk = History::new(MAX_HISTORY_WINDOW, FASTEST_GUI_INTERVAL);
+        for at in [start, start + interval] {
+            system.history.push(
+                at,
+                StoredFrame {
+                    frame: [Reading::Value(42.0); SYSTEM_SENSORS.len()].into(),
+                    interval,
+                },
+            );
+            ping.record(at, None, Reading::Value(10.0));
+            ping.record_quality(at, [Some(1.0), Some(0.0)]);
+            disk.push(
+                at,
+                StorageFrame {
+                    values: [Some(Reading::Value(1.0)); STORAGE_SENSOR_COUNT],
+                    interval,
+                },
+            );
+        }
+        let mut storage = StorageMonitor::start(interval).unwrap();
+        storage.volumes.push(("test".into(), Arc::from("test")));
+        storage.history.insert("test".into(), disk);
+        let mut dashboard = DashboardReadings {
+            storage: Some(storage),
+            custom_ping: Some(CustomPingMonitor {
+                sampler: Err(String::new()),
+                targets: Arc::default(),
+                series: vec![CustomPingSeries {
+                    address: Arc::from("test"),
+                    history: ping,
+                    detail: String::new(),
+                }],
+            }),
+            ..Default::default()
+        };
+        let mut previous = build_snapshot(now, "", &system, &[], &dashboard, &FALLBACK_AXES);
+        assert_eq!(previous.storage[0].metrics[0].points.len(), 2);
+        let mut window = HistoryWindow::new(MAX_HISTORY_WINDOW);
+        window.resize(now, Duration::from_secs(30));
+        Arc::make_mut(&mut previous).retain_window(now, window);
+        assert!(dashboard.retain_history(now, window, &mut system, &mut []));
+        assert!(dashboard.storage.as_ref().unwrap().latest.get().is_none());
+        let updated = build_snapshot(now, "", &system, &[], &dashboard, &FALLBACK_AXES);
+        for snapshot in [previous, updated] {
+            for metric in [
+                &snapshot.metrics[CPU_USAGE_INDEX],
+                &snapshot.storage[0].metrics[0],
+                &snapshot.custom_ping_metrics[0],
+                &snapshot.custom_quality[0][0],
+                &snapshot.custom_quality[1][0],
+            ] {
+                assert_eq!(metric.points.len(), 1);
+                assert_eq!(metric.points[0].at, start + interval);
+            }
+        }
+        assert!(dashboard.retain_history(now + interval, window, &mut system, &mut []));
+        assert_eq!(system.history.len(), 0);
+        assert_eq!(dashboard.storage.unwrap().history["test"].len(), 0);
+        let ping = dashboard.custom_ping.unwrap();
+        assert_eq!(ping.series[0].history.group.history.len(), 0);
+        assert_eq!(ping.series[0].history.quality.history.len(), 0);
+    }
+
+    #[test]
     fn snapshot_keeps_sensor_order_and_preserves_only_the_live_history() {
         let start = Instant::now();
-        let now = start + HISTORY_WINDOW;
+        let now = start + MAX_HISTORY_WINDOW;
         let interval = Duration::from_millis(200);
         let prior_interval = Duration::from_secs(1);
         let mut system = Group::new(start, interval, FASTEST_GUI_INTERVAL);
@@ -3447,7 +3721,7 @@ mod tests {
             [MetricPoint { at, reading: Reading::Value(20.0), interval: sample_interval }]
                 if *at == start + interval && *sample_interval == prior_interval
         ));
-        assert_eq!(system.capacity, 3000);
+        assert_eq!(system.history.capacity(), 3000);
         assert_eq!(snapshot.metrics[0].axis_max, 100.0);
         assert!(
             snapshot.metrics[2..5]
@@ -3544,9 +3818,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live Windows collection across the shortest dashboard window"]
+    fn live_history_window_shrinks_and_refills_without_restarting_collection() {
+        let monitor = Monitor::start(Vec::new(), 200, CpuMetrics::default(), u32::MAX).unwrap();
+        monitor.set_frame_target(FrameTarget::Off);
+        let wait = |ready: &dyn Fn(&Snapshot) -> bool| {
+            let until = Instant::now() + Duration::from_secs(45);
+            loop {
+                if let Some(snapshot) = monitor.snapshot()
+                    && ready(&snapshot)
+                {
+                    return snapshot;
+                }
+                assert!(Instant::now() < until, "tempo esgotado aguardando a coleta");
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let first = wait(&|s| !s.metrics[CPU_USAGE_INDEX].points.is_empty());
+        let start = first.metrics[CPU_USAGE_INDEX].points[0].at;
+        drop(first);
+        // Simulate a minimized panel while collecting beyond the short window.
+        thread::sleep(Duration::from_secs(32));
+        let full = wait(&|s| s.at.duration_since(start) >= Duration::from_secs(32));
+        let before = &full.metrics[CPU_USAGE_INDEX].points;
+        assert_eq!(before[0].at, start);
+        let recent = before.last().unwrap().at;
+        let short = Duration::from_secs(30);
+        let changed = Instant::now();
+        monitor.set_history_window(changed, short);
+        let trimmed = wait(&|s| s.at >= changed);
+        let kept = &trimmed.metrics[CPU_USAGE_INDEX].points;
+        assert!(kept.len() < before.len());
+        assert!(kept.iter().all(|p| trimmed.at.duration_since(p.at) < short));
+        assert!(kept.iter().any(|p| p.at == recent));
+        monitor.set_history_window(Instant::now(), MAX_HISTORY_WINDOW);
+        let expanded = wait(&|s| s.at >= trimmed.at + Duration::from_secs(1));
+        let after = &expanded.metrics[CPU_USAGE_INDEX].points;
+        assert!(after[0].at >= kept[0].at);
+        assert!(after.len() > kept.len());
+        eprintln!(
+            "CPU: {} -> {} -> {} amostras",
+            before.len(),
+            kept.len(),
+            after.len()
+        );
+    }
+
+    #[test]
     #[ignore = "manual Windows hardware and permissions diagnostic"]
     fn live_diagnostics() {
-        let monitor = Monitor::start(Vec::new(), 200, CpuMetrics::default()).unwrap();
+        let monitor = Monitor::start(Vec::new(), 200, CpuMetrics::default(), u32::MAX).unwrap();
         monitor.set_diagnostics(|_| true);
         monitor.set_frame_target(FrameTarget::Process(std::process::id()));
         monitor.set_custom_ping_targets(&["127.0.0.1".into()]);
@@ -3598,11 +3919,108 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run in isolation with a working NVIDIA and Radeon device"]
+    fn gpu_libraries_follow_panel_demand_and_pnp_selections() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::core::w;
+
+        let loaded = || unsafe {
+            (
+                !GetModuleHandleW(w!("nvml.dll")).is_null(),
+                !GetModuleHandleW(w!("amdadlx64.dll")).is_null(),
+            )
+        };
+        assert_eq!(loaded(), (false, false));
+        let monitor = Monitor::start(Vec::new(), 200, CpuMetrics::default(), 0).unwrap();
+        let wait = |selected: &[Selection], expected: (bool, bool)| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(s) = monitor.snapshot()
+                    && s.gpu_selections == selected
+                    && loaded() == expected
+                    && s.gpus.iter().all(|g| {
+                        if expected == (false, false) {
+                            g.metrics.iter().all(|metric| metric.points.is_empty())
+                        } else {
+                            g.metrics[0]
+                                .points
+                                .iter()
+                                .any(|p| matches!(p.reading, Reading::Value(_)))
+                        }
+                    })
+                    && s.gpus.len() == selected.len().max(1)
+                {
+                    eprintln!("NVML / ADLX = {expected:?} · {}", s.notice);
+                    return s;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "esperado {expected:?}, DLLs {:?}, estado {:?}",
+                    loaded(),
+                    monitor.latest_snapshot().map(|s| (
+                        s.notice.clone(),
+                        s.gpu_devices.len(),
+                        s.gpus.len()
+                    ))
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let menu = wait(&[], (false, false));
+        let choice = |vendor| {
+            let info = menu
+                .gpu_devices
+                .iter()
+                .find(|d| d.index.vendor() == vendor)
+                .unwrap();
+            assert!(info.id.contains(":pnp:"));
+            info.selection()
+        };
+        let nv = choice(Vendor::Nvidia);
+        let rd = choice(Vendor::Radeon);
+        monitor.set_gpu_history_mask(1);
+        let auto = wait(&[], (true, false));
+        let first = auto
+            .gpu_devices
+            .iter()
+            .find(|d| d.matches_selection(&nv))
+            .unwrap();
+        assert!(first.id.starts_with("nvidia:GPU-"));
+        let canonical = first.selection();
+        for (choices, libraries) in [
+            (vec![nv.clone(), rd.clone()], (true, true)),
+            (vec![rd.clone()], (false, true)),
+            (vec![canonical.clone()], (true, false)),
+            (vec![rd], (false, true)),
+            (vec![nv], (true, false)),
+        ] {
+            monitor.set_gpu_selections(choices.clone());
+            let snapshot = wait(&choices, libraries);
+            assert_eq!(snapshot.gpu_devices.len(), menu.gpu_devices.len());
+            for (gpu, selection) in snapshot.gpus.iter().zip(&choices) {
+                assert!(
+                    snapshot
+                        .gpu_devices
+                        .iter()
+                        .any(|d| d.index == gpu.index && d.matches_selection(selection))
+                );
+            }
+        }
+        monitor.set_gpu_selections(Vec::new());
+        monitor.set_gpu_history_mask(0);
+        wait(&[], (false, false));
+        monitor.set_gpu_history_mask(1);
+        wait(&[], (true, false));
+        drop(monitor);
+        assert_eq!(loaded(), (false, false));
+    }
+
+    #[test]
     #[ignore = "requires a working NVIDIA and Radeon device"]
     fn monitors_two_physical_gpus_and_preserves_the_remaining_history() {
         let nvidia = GpuIndex::Nvidia(0);
         let radeon = GpuIndex::Radeon(0);
-        let monitor = Monitor::start(Vec::new(), 1_000, CpuMetrics::default()).unwrap();
+        let monitor = Monitor::start(Vec::new(), 1_000, CpuMetrics::default(), u32::MAX).unwrap();
         monitor.set_frame_target(FrameTarget::Off);
         let wait_for_gpus = |indices: &[GpuIndex]| {
             let until = Instant::now() + Duration::from_secs(8);

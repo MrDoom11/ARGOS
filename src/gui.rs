@@ -215,7 +215,12 @@ pub(crate) fn run(
         },
         |index| vec![Selection::Index(index)],
     );
-    let monitor = Monitor::start(selections, refresh_ms, board.cpu_metrics())?;
+    let monitor = Monitor::start(
+        selections,
+        refresh_ms,
+        board.cpu_metrics(),
+        board.gpu_history_mask(),
+    )?;
     monitor.set_diagnostics(|id| board.contains(id));
     monitor.set_game_latency_enabled(board.game_enabled());
     monitor.set_custom_ping_targets(board.active_ping_targets());
@@ -477,6 +482,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     && drawable
                     && let Ok(mut app) = state.try_borrow_mut()
                 {
+                    if app.snapshot.is_none() {
+                        app.refresh();
+                    }
                     if !appearance::is_layered(hwnd) {
                         app.paint_opaque(dc, client(hwnd));
                     } else if !app.present_layered(hwnd, dc, client(hwnd)) {
@@ -526,7 +534,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         .update_notice
                         .as_mut()
                         .is_some_and(|notice| notice.tick(now, can_show));
-                    if drawable && (app.refresh() || app.snapshot_is_stale(now) || notice_changed) {
+                    if !drawable {
+                        app.snapshot = None;
+                        app.monitor.discard_idle_snapshot(now);
+                    } else if app.refresh() || app.snapshot_is_stale(now) || notice_changed {
                         drop(app);
                         invalidate(hwnd);
                     }
@@ -1620,7 +1631,7 @@ fn select_gpu(app: &mut Window, index: Option<usize>) -> bool {
             if !app.board.panels.iter().flatten().any(|&slot| {
                 app.board
                     .gpu_sensor(slot)
-                    .is_some_and(|(id, _)| id == gpu.id)
+                    .is_some_and(|(id, _)| gpu.matches_id(id))
             }) {
                 let slot = app.board.register_gpu_sensor(
                     &gpu.id,
@@ -2027,6 +2038,7 @@ fn apply_board_change(
         return;
     };
     let old_interval = app.board.refresh_ms;
+    let old_period = app.board.period;
     let old_appearance = app.board.appearance;
     let old_topmost = app.board.always_on_top;
     let old_dropdown = app.board.dropdown.clone();
@@ -2037,6 +2049,9 @@ fn apply_board_change(
     let interval = app.board.refresh_ms;
     if interval != old_interval {
         app.monitor.set_interval_ms(interval);
+    }
+    if app.board.period != old_period {
+        app.sync_history_window(Instant::now());
     }
     app.monitor.set_cpu_metrics(app.board.cpu_metrics());
     app.monitor
@@ -2255,6 +2270,7 @@ struct Window {
 
 impl Window {
     fn new(monitor: Monitor, board: Board, dpi: u32, source: Source) -> Self {
+        monitor.set_history_window(Instant::now(), board.history_window());
         monitor.set_gpu_history_mask(board.gpu_history_mask());
         Self {
             monitor,
@@ -2322,6 +2338,15 @@ impl Window {
         self.tray.as_ref().is_some_and(tray::Tray::available)
     }
 
+    fn sync_history_window(&mut self, now: Instant) {
+        let window = self
+            .monitor
+            .set_history_window(now, self.board.history_window());
+        if let Some(snapshot) = &mut self.snapshot {
+            Arc::make_mut(snapshot).retain_window(now, window);
+        }
+    }
+
     fn request_snapshot(&self) -> Option<Arc<Snapshot>> {
         self.monitor
             .set_gpu_history_mask(self.board.gpu_history_mask());
@@ -2347,8 +2372,21 @@ impl Window {
         {
             return false;
         }
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(&prev.gpu_devices, &next.gpu_devices))
+        {
+            for info in next.gpu_devices.iter() {
+                if let Some(pnp) = &info.system_id
+                    && info.persistent
+                {
+                    self.board.bind_gpu_identity(pnp, &info.id);
+                }
+            }
+        }
         if let Some(id) = self.board.gpu_ids.first().cloned().or_else(|| {
-            let primary = next.gpus.first()?;
+            let primary = next.gpus.first().filter(|g| !g.preview)?;
             next.gpu_devices
                 .iter()
                 .find(|gpu| gpu.index == primary.index && gpu.persistent)
@@ -2356,7 +2394,7 @@ impl Window {
         }) {
             self.board.bind_legacy_gpu(&id);
         }
-        for gpu in &next.gpus {
+        for gpu in next.gpus.iter().filter(|g| !g.preview) {
             if let Some(info) = next.gpu_devices.iter().find(|info| info.index == gpu.index) {
                 for index in 0..CPU_USAGE_INDEX {
                     if gpu.has_sensor(index) {
@@ -3007,7 +3045,10 @@ impl Window {
             menu.group_icon(&info.label().replace('&', "&&"), Icon::Gpu, |items| {
                 let mut source = None;
                 for (base, metric) in gpu.metrics.iter().enumerate() {
-                    let index = if !info.persistent && position == 0 && self.board.contains(base) {
+                    // Let the first real sample resolve the automatic driver order.
+                    let index = if gpu.preview
+                        || (!info.persistent && position == 0 && self.board.contains(base))
+                    {
                         Some(base)
                     } else {
                         self.board.gpu_sensor_slot(&info.id, base)
@@ -3042,7 +3083,8 @@ impl Window {
             .filter(|&slot| {
                 self.board.gpu_sensor(slot).is_some_and(|(id, _)| {
                     !snapshot.gpu_devices.iter().any(|info| {
-                        info.id == id && snapshot.gpus.iter().any(|gpu| gpu.index == info.index)
+                        info.matches_id(id)
+                            && snapshot.gpus.iter().any(|gpu| gpu.index == info.index)
                     })
                 })
             })
@@ -3075,7 +3117,10 @@ impl Window {
             return Some((&self.unavailable_storage[index], Some(&id[..8])));
         }
         let (info, base) = if let Some((id, base)) = self.board.gpu_sensor(index) {
-            (snapshot.gpu_devices.iter().find(|gpu| gpu.id == id), base)
+            (
+                snapshot.gpu_devices.iter().find(|gpu| gpu.matches_id(id)),
+                base,
+            )
         } else if index < CPU_USAGE_INDEX {
             let primary = snapshot.gpus.first();
             (
@@ -3520,7 +3565,7 @@ impl Window {
             } else {
                 snapshot.at
             };
-            let period = Duration::from_secs(PERIODS[self.board.period].0);
+            let period = self.board.history_window();
             let frames_current = snapshot.frame_target == self.monitor.frame_target();
             let network_current = self
                 .board
@@ -3954,6 +3999,9 @@ fn reveal_panel(hwnd: HWND, state: &RefCell<Window>) {
     if dropdown_active(state) {
         dropdown_mode::reveal(hwnd, state, false);
         return;
+    }
+    if let Ok(mut app) = state.try_borrow_mut() {
+        app.refresh();
     }
     unsafe {
         if IsIconic(hwnd) != 0 {

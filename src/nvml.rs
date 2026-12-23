@@ -1,9 +1,11 @@
 use std::{
-    ffi::{CStr, OsStr, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     fmt, io, mem,
     os::windows::ffi::OsStrExt,
-    path::PathBuf,
-    ptr, thread,
+    path::{Path, PathBuf},
+    ptr,
+    rc::Rc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -32,6 +34,7 @@ type Init = unsafe extern "C" fn() -> Status;
 type SystemString = unsafe extern "C" fn(*mut c_char, u32) -> Status;
 type DeviceCount = unsafe extern "C" fn(*mut u32) -> Status;
 type DeviceByIndex = unsafe extern "C" fn(u32, *mut DeviceHandle) -> Status;
+type DeviceByBus = unsafe extern "C" fn(*const c_char, *mut DeviceHandle) -> Status;
 type DeviceString = unsafe extern "C" fn(DeviceHandle, *mut c_char, u32) -> Status;
 type DeviceValue<T> = unsafe extern "C" fn(DeviceHandle, *mut T) -> Status;
 type DeviceSelectorValue = unsafe extern "C" fn(DeviceHandle, u32, *mut u32) -> Status;
@@ -309,6 +312,7 @@ pub struct Nvml {
     shutdown: Init,
     count: Symbol<DeviceCount>,
     by_index: Symbol<DeviceByIndex>,
+    by_bus: Symbol<DeviceByBus>,
     driver_version: Symbol<SystemString>,
     library_version: Symbol<SystemString>,
     name: Symbol<DeviceString>,
@@ -334,8 +338,20 @@ pub struct Nvml {
 }
 
 impl Nvml {
-    pub fn load() -> Result<Self, Error> {
-        let library = Library::open()?;
+    pub(crate) fn load(driver_library: Option<&Path>) -> Result<Self, Error> {
+        if let Some(path) = driver_library.filter(|p| p.is_absolute())
+            && let Ok(library) = Library::load(
+                path.as_os_str(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            && let Ok(nvml) = Self::initialize(library)
+        {
+            return Ok(nvml);
+        }
+        Self::initialize(Library::open()?)
+    }
+
+    fn initialize(library: Library) -> Result<Self, Error> {
         // Every symbol name below is paired with its declaration in nvml.h.
         unsafe {
             let init: Symbol<Init> = library.symbol(c"nvmlInit_v2");
@@ -369,6 +385,7 @@ impl Nvml {
                 shutdown,
                 count,
                 by_index,
+                by_bus: library.symbol(c"nvmlDeviceGetHandleByPciBusId_v2"),
                 driver_version: library.symbol(c"nvmlSystemGetDriverVersion"),
                 library_version: library.symbol(c"nvmlSystemGetNVMLVersion"),
                 name: library.symbol(c"nvmlDeviceGetName"),
@@ -416,7 +433,7 @@ impl Nvml {
         Ok(count)
     }
 
-    pub fn device(&self, index: u32) -> Result<Device<'_>, Error> {
+    pub fn device(self: &Rc<Self>, index: u32) -> Result<Device, Error> {
         let mut handle = DeviceHandle(ptr::null_mut());
         // NVML validates the index and writes its opaque handle to handle.
         self.by_index
@@ -426,7 +443,10 @@ impl Nvml {
                 "a NVML devolveu um identificador de GPU nulo",
             ));
         }
-        Ok(Device { nvml: self, handle })
+        Ok(Device {
+            nvml: Rc::clone(self),
+            handle,
+        })
     }
 }
 
@@ -448,12 +468,22 @@ fn read_string(query: impl FnOnce(*mut c_char, u32) -> Result<(), Error>) -> Res
     Ok(text.to_string_lossy().into_owned())
 }
 
-pub struct Device<'a> {
-    nvml: &'a Nvml,
+pub struct Device {
+    nvml: Rc<Nvml>,
     handle: DeviceHandle,
 }
 
-impl<'a> Device<'a> {
+impl Device {
+    pub(crate) fn matches_pci_bus(&self, bus: &str) -> bool {
+        let (Ok(by_bus), Ok(bus)) = (self.nvml.by_bus.get(), CString::new(bus)) else {
+            return false;
+        };
+        let mut handle = DeviceHandle(ptr::null_mut());
+        // Both handles belong to this live NVML session.
+        let status = unsafe { by_bus(bus.as_ptr(), &mut handle) };
+        status == SUCCESS && handle.0 == self.handle.0
+    }
+
     pub fn name(&self) -> Result<String, Error> {
         self.device_string(self.nvml.name)
     }
@@ -630,14 +660,14 @@ impl<'a> Device<'a> {
         }
     }
 
-    pub fn gpm_sampler(&self) -> Result<GpmSampler<'a>, Error> {
+    pub fn gpm_sampler(&self) -> Result<GpmSampler, Error> {
         self.nvml.gpm_sample.get()?;
         self.nvml.gpm_metrics.get()?;
         let free = self.nvml.gpm_free.get()?;
         let first = Sample::alloc(self.nvml.gpm_alloc, free)?;
         let second = Sample::alloc(self.nvml.gpm_alloc, free)?;
         Ok(GpmSampler {
-            nvml: self.nvml,
+            nvml: Rc::clone(&self.nvml),
             device: self.handle,
             first,
             second,
@@ -670,12 +700,13 @@ impl Drop for Sample {
     }
 }
 
-pub struct GpmSampler<'a> {
-    nvml: &'a Nvml,
+pub struct GpmSampler {
     device: DeviceHandle,
     first: Sample,
     second: Sample,
     baseline: Option<Instant>,
+    // Drop the samples before unloading the DLL that provides Sample::free.
+    nvml: Rc<Nvml>,
 }
 
 pub struct GpmReading {
@@ -683,7 +714,7 @@ pub struct GpmReading {
     pub metrics: [(&'static GpmMetric, Result<f64, Error>); GPM_METRICS.len()],
 }
 
-impl GpmSampler<'_> {
+impl GpmSampler {
     pub fn read(&mut self, interval: Duration) -> Result<GpmReading, Error> {
         Self::validate_interval(interval)?;
         let start = match self.baseline {

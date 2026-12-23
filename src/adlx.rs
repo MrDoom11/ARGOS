@@ -5,6 +5,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::mem;
 use std::ptr::{NonNull, null, null_mut};
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -318,7 +319,7 @@ impl Adlx {
         self.gpus.size()
     }
 
-    pub(crate) fn device(&self, index: u32) -> Result<Device<'_>, String> {
+    pub(crate) fn device(self: &Rc<Self>, index: u32) -> Result<Device, String> {
         if index >= self.device_count() {
             return Err(format!("índice ADLX {index} fora da lista de GPUs Radeon"));
         }
@@ -333,9 +334,8 @@ impl Adlx {
             .map(f64::from);
         Ok(Device {
             gpu,
-            gpus: &self.gpus,
+            owner: Rc::clone(self),
             index,
-            monitoring: &self.monitoring,
             name,
             persistent_id,
             total_vram_mib,
@@ -473,17 +473,17 @@ pub(crate) struct Sample {
     pub(crate) shared_memory_mib: Option<f64>,
 }
 
-pub(crate) struct Device<'a> {
+pub(crate) struct Device {
     gpu: Interface<GpuVtbl>,
-    gpus: &'a Interface<ListVtbl>,
+    // Release the GPU interface before terminating its ADLX session.
+    owner: Rc<Adlx>,
     index: u32,
-    monitoring: &'a Interface<MonitoringVtbl>,
     name: String,
     persistent_id: Option<String>,
     total_vram_mib: Option<f64>,
 }
 
-impl<'a> Device<'a> {
+impl Device {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -495,9 +495,9 @@ impl<'a> Device<'a> {
     pub(crate) fn adapter_luid(&self) -> Option<LUID> {
         let luid = self.gpu.adapter_luid()?;
         // A logical adapter shared by multiple physical GPUs cannot identify this GPU alone.
-        for index in 0..self.gpus.size() {
+        for index in 0..self.owner.gpus.size() {
             if index != self.index {
-                let other: Interface<GpuVtbl> = self.gpus.at(index).ok()?;
+                let other: Interface<GpuVtbl> = self.owner.gpus.at(index).ok()?;
                 let other_luid = other.adapter_luid()?;
                 if (other_luid.LowPart, other_luid.HighPart) == (luid.LowPart, luid.HighPart) {
                     return None;
@@ -516,14 +516,14 @@ impl<'a> Device<'a> {
     }
 
     fn read_metrics(&self, supported: &Capabilities) -> Result<Sample, String> {
-        let monitoring = self.monitoring;
+        let monitoring = &self.owner.monitoring;
         let metrics = Interface::get("GetCurrentGPUMetrics", |out| unsafe {
             (monitoring.methods().current_gpu_metrics)(monitoring.raw(), self.gpu.raw(), out)
         })?;
         Ok(supported.sample(&metrics))
     }
 
-    pub(crate) fn start(self) -> Result<Sampler<'a>, String> {
+    pub(crate) fn start(self) -> Result<Sampler, String> {
         let supported = self.capabilities()?;
         Ok(Sampler {
             device: self,
@@ -532,7 +532,7 @@ impl<'a> Device<'a> {
     }
 
     fn capabilities(&self) -> Result<Capabilities, String> {
-        let monitoring = self.monitoring;
+        let monitoring = &self.owner.monitoring;
         let support = Interface::get("GetSupportedGPUMetrics", |out| unsafe {
             (monitoring.methods().supported_gpu_metrics)(monitoring.raw(), self.gpu.raw(), out)
         })?;
@@ -540,12 +540,12 @@ impl<'a> Device<'a> {
     }
 }
 
-pub(crate) struct Sampler<'a> {
-    device: Device<'a>,
+pub(crate) struct Sampler {
+    device: Device,
     supported: Capabilities,
 }
 
-impl Sampler<'_> {
+impl Sampler {
     pub(crate) fn total_vram_mib(&self) -> Option<f64> {
         self.device.total_vram_mib()
     }
