@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="#instalação">Instalação</a> · <a href="#guia-do-painel">Guia do painel</a> · <a href="#logs-e-análise-de-telemetria">Logs e análise</a> · <a href="#métricas-e-permissões">Métricas</a> · <a href="#compilar-do-código-fonte">Compilação</a> · <a href="#diagnóstico-no-console">Diagnóstico</a> · <a href="ROADMAP.md">Roadmap</a>
+  <a href="#instalação">Instalação</a> · <a href="#guia-do-painel">Configurações</a> · <a href="#logs-e-análise-de-telemetria">Logs</a> · <a href="#analisador-de-telemetria">Analisador</a> · <a href="#comparar-mostradores">Comparar gráficos</a> · <a href="#métricas-e-permissões">Métricas</a> · <a href="#compilar-do-código-fonte">Compilação</a> · <a href="#diagnóstico-no-console">Diagnóstico</a> · <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 ![Painel do ARGOS em tema escuro com gráficos de temperatura, potência, atividade da GPU, VRAM, CPU e RAM](docs/screenshots/painel.jpg)
@@ -26,6 +26,9 @@
 ## O que o ARGOS monitora
 
 O ARGOS é um aplicativo nativo escrito em Rust. Ele obtém as leituras diretamente das APIs do Windows e dos drivers de vídeo e mantém o histórico em memória no próprio computador.
+
+<details>
+<summary>Ver todos os grupos de sensores e as leituras disponíveis</summary>
 
 | Grupo | Leituras disponíveis |
 | --- | --- |
@@ -39,6 +42,8 @@ O ARGOS é um aplicativo nativo escrito em Rust. Ele obtém as leituras diretame
 | **Quadros** | FPS do aplicativo, 1% Low, GPU Busy, pico do intervalo entre quadros e pico do tempo dentro de `Present()`. |
 | **Rede** | Download e upload do adaptador físico escolhido, latência do aplicativo, ping personalizado para até quatro destinos, jitter e perda de respostas ICMP. |
 | **Armazenamento** | Taxas e latências médias de leitura e escrita, atividade de E/S e espaço ocupado por volume local. |
+
+</details>
 
 ## Instalação
 
@@ -88,6 +93,23 @@ Com o painel fechado, **Somente executar** pode oferecer a escolha entre a vers�
 
 Na primeira abertura, o guia rápido apresenta os controles. Se houver um segundo monitor, o ARGOS abre nele por padrão. A grade inicial mostra **uso da CPU**, **temperatura da CPU**, **RAM usada** e **FPS**. Abra o menu com o **botão direito** para ajustar a exibição.
 
+Para montar um painel de jogos, abra **Grade → Presets → Jogos** ou escolha as leituras em **Sensores**. Use **Ctrl+K** para localizar um ajuste pelo nome. Clique nas imagens para ampliá-las.
+
+| **Sensores · F2** | **Grade · F4** |
+| :---: | :---: |
+| [![Menu Sensores com oito leituras ativas, de uso da CPU a upload, e um lápis ao lado de cada nome](docs/screenshots/menu-sensores.png)](docs/screenshots/menu-sensores.png) | [![Menu Grade com quatro colunas e duas linhas selecionadas na matriz de 10 × 10](docs/screenshots/menu-grade.png)](docs/screenshots/menu-grade.png) |
+| Marque as leituras por categoria. Em **Ativos**, use o lápis para renomeá-las. | Clique no canto inferior direito da área desejada. A grade 4 × 2 do exemplo tem oito posições. |
+
+| **Aparência** | **Preferências** |
+| :---: | :---: |
+| [![Menu Aparência no tema claro com opacidade do fundo em 100% e ajuste de cores por sensor](docs/screenshots/menu-aparencia.png)](docs/screenshots/menu-aparencia.png) | [![Menu Preferências no modo Somente executar com opções de administrador, atualizações, ajuda e recuperação](docs/screenshots/menu-preferencias.png)](docs/screenshots/menu-preferencias.png) |
+| Escolha o tema, a opacidade do fundo e as cores de cada sensor. | Gerencie as atualizações e a inicialização. Iniciar com o Windows exige a instalação. |
+
+**Coleta** define o intervalo entre leituras. A cada 200 ms, o painel solicita cinco leituras por segundo. **Histórico** (`F3`) define o período que o painel mantém em memória. Para guardar uma sessão mais longa, use [Logs](#logs-e-análise-de-telemetria).
+
+<details>
+<summary>Ver atalhos, formatos de exibição e controles da janela</summary>
+
 | Para fazer isto | Use |
 | --- | --- |
 | Localizar um sensor ou ajuste | Use **Ctrl+K** no menu rápido. A busca reconhece o nome original e o nome personalizado. Arraste o menu pelo cabeçalho para ver a grade enquanto edita. |
@@ -103,11 +125,16 @@ Na primeira abertura, o guia rápido apresenta os controles. Se houver um segund
 | Definir o histórico | Em **Histórico** (`F3`), escolha 30 s, 1 min, 2 min ou 5 min. O painel mantém na RAM apenas as amostras desse período. Reduzir o período descarta as leituras mais antigas. Ao ampliá-lo, o gráfico se completa com as próximas coletas. |
 | Alterar a cadência de leitura | Em **Coleta**, escolha 100, 200, 500 ou 1.000 ms. A coleta desconta o tempo da consulta quando ela cabe no intervalo. Após uma pausa, os sensores retomam sem repetir leituras para preencher a lacuna. O GPM da NVIDIA exige no mínimo 101 ms. |
 
+</details>
+
 A coleta continua enquanto a janela estiver minimizada. Para mostrar o painel outra vez, clique no ícone do ARGOS perto do relógio. As preferências de gráficos, aparência e posição da janela ficam em `%LOCALAPPDATA%\ARGOS\dashboard-multi.cfg`. Layouts da versão 0.2.x podem ser reaproveitados na primeira abertura.
 
 ### Presets
 
 Cada preset substitui todas as páginas da grade por uma página editável. A prévia indica as dimensões antes de confirmar. O ARGOS preserva os nomes personalizados, as cores, o intervalo de coleta, o histórico selecionado e as preferências da janela.
+
+<details>
+<summary>Ver os sete presets e os sensores de cada perfil</summary>
 
 Os presets usam gráficos para todas as leituras compatíveis, incluindo FPS e 1% Low. O consumo por aplicativo mantém o ranking, o limite térmico da CPU mostra o estado e os erros WHEA usam um contador.
 
@@ -125,15 +152,27 @@ Os presets usam a primeira GPU monitorada. Em **Streaming**, o ARGOS usa o motor
 
 **Escolha do desenvolvedor** preserva a posição das 24 células. Compara até dois volumes, dando preferência às unidades C: e Y:, e mantém os destinos de ping configurados. Quando faltar algum dispositivo, a célula mostra as demais curvas do grupo ou fica vazia. Na última linha, duas listas agrupam os limites de CPU e GPU e os apps com maior uso de CPU e RAM.
 
+</details>
+
 ### Modo dropdown
 
 Em **Janela**, escolha o monitor e ative o modo dropdown. O painel fica recolhido no topo e abre quando o cursor permanece na faixa de ativação. Ajuste **Largura da faixa** de 5% a 100% do monitor e **Tempo para abrir** de imediato a 1 s, em passos de 50 ms. O padrão de abertura é 150 ms. Você também pode configurar um atalho global. **Fixar aberto** mantém o painel visível. Os gráficos e a coleta continuam ativos enquanto ele estiver recolhido.
 
-### Logs e análise de telemetria
+## Logs e análise de telemetria
 
-Abra **Logs → Iniciar log**. Para encerrar, escolha **Encerrar log** ou use o atalho que você definiu em **Definir atalho global**. O atalho também funciona durante um jogo e com o painel oculto. O painel exibe um aviso curto ao iniciar o log e outro após salvar os arquivos, inclusive no encerramento automático. Com o painel oculto, só o aviso mais recente aguarda a próxima abertura. Uma marca discreta no canto do painel e a dica do ícone na bandeja indicam quando o log está ativo. Em caso de falha, consulte **Logs → Ver erro do log**. O ARGOS inicia com o log desligado.
+O ARGOS inicia com o log desligado. Para investigar uma queda de FPS, registre alguns segundos antes e depois do problema. As capturas a seguir mostram o **ARGOS 0.6.0 com dados simulados**.
 
-Em **Configurações de log**, antes de iniciar, escolha a pasta, o intervalo do painel e os dados que deseja salvar. Configure os sensores com `F2`. Alguns recursos têm cadência própria. Para encerrar automaticamente, indique a duração em minutos. Zero mantém o controle manual. O ARGOS preserva os arquivos até que você os remova.
+1. Abra **Sensores** (`F2`) e ative as leituras que quer comparar, como uso da CPU, atividade da GPU e FPS do aplicativo. Em **Sensores → FPS → Aplicativo monitorado**, escolha o jogo ou acompanhe o aplicativo em foco.
+2. Antes de iniciar, abra **Logs → Configurações de log**. Escolha a pasta, os dados e o intervalo do painel. Defina a duração em minutos ou use `0` para encerrar manualmente. Alguns sensores têm intervalo próprio.
+3. Use **Logs → Iniciar log** e depois **Encerrar log**. Para controlar a sessão durante um jogo, configure **Logs → Definir atalho global**. O atalho funciona mesmo com o painel oculto.
+4. Abra **Logs → Analisar logs** para [examinar a sessão](#analisador-de-telemetria). Para localizar os arquivos, use **Logs → Abrir pasta de logs**.
+
+| **Logs** | **Configurações de log** |
+| :---: | :---: |
+| [![Menu Logs com ações para iniciar, analisar e configurar uma sessão e com os eventos recentes dos processos](docs/screenshots/menu-logs.png)](docs/screenshots/menu-logs.png) | [![Configurações de log com pasta padrão, sensores e processos, intervalo de 200 ms e duração de 15 minutos](docs/screenshots/configuracoes-log.png)](docs/screenshots/configuracoes-log.png) |
+| Consulte as últimas aberturas e saídas de processos na linha do tempo. | Neste exemplo, o ARGOS registra sensores e processos por 15 minutos. |
+
+O painel mostra um aviso curto ao iniciar e outro após salvar os arquivos, inclusive no encerramento automático. Se estiver oculto, exibe apenas o aviso mais recente ao reaparecer. Uma marca no canto do painel e a dica do ícone na bandeja indicam que o log está ativo. Em caso de falha, consulte **Logs → Ver erro do log**.
 
 | Dados incluídos | O que o ARGOS salva |
 | --- | --- |
@@ -141,34 +180,88 @@ Em **Configurações de log**, antes de iniciar, escolha a pasta, o intervalo do
 | Apenas sensores | Leituras do painel e inventário, sem histórico dos processos. |
 | Sensores e processos + detalhes | Acrescenta o caminho do executável e nomes de opções reconhecidas aos eventos. Os valores dos argumentos e a linha de comando completa ficam de fora. |
 
-O inventário no início do log identifica a versão e a compilação do Windows, o tempo ligado, a execução com privilégios elevados, CPU, memória utilizável, GPUs e drivers, discos locais e plano de energia. O log informa há quanto tempo o painel coleta dados e o estado inicial das sessões de FPS e descoberta de ping. Quando você inclui processos, registra também se a captura de disco e rede já estava ativa ou aguardava uma nova tentativa. Os dados disponíveis dependem das permissões e do hardware.
+Cada sessão fica em uma pasta com data e hora em `%LOCALAPPDATA%\ARGOS\Logs` por padrão. As versões de teste usam `%LOCALAPPDATA%\ARGOS\Preview\Logs`. **Abrir pasta de logs** leva à última sessão desta execução ou à pasta de sessões. Os arquivos permanecem no computador até que você os remova.
 
-**Abrir pasta de logs** abre a última sessão desta execução ou a pasta de sessões. Cada log fica em uma subpasta com data e hora. O destino padrão é `%LOCALAPPDATA%\ARGOS\Logs` ou, nas versões de teste, `%LOCALAPPDATA%\ARGOS\Preview\Logs`.
+<details>
+<summary>O que fica salvo e como os arquivos são escritos durante a coleta</summary>
+
+O ARGOS cria dois arquivos ao iniciar a sessão. As exportações `serie.csv` e `analise-ia.txt` são opcionais e podem ser geradas depois, no analisador.
 
 | Arquivo | Conteúdo |
 | --- | --- |
 | `log.txt` | Sessão completa com guia de leitura, amostras, eventos, rankings e consumo por PID. Ao encerrar, recebe as estatísticas e o total de lotes perdidos. |
-| `timeline.txt` | Processos presentes na primeira leitura, aberturas, saídas e mudanças de serviços, com os dados de cada processo. |
+| `timeline.txt` | Quando a coleta inclui processos, registra os programas presentes na primeira leitura, aberturas, saídas e mudanças de serviços, com os dados de cada processo. |
+
+O inventário no início do log identifica a versão e a compilação do Windows, o tempo ligado, a execução com privilégios elevados, CPU, memória utilizável, GPUs e drivers, discos locais e plano de energia. O log informa há quanto tempo o painel coleta dados e o estado inicial das sessões de FPS e descoberta de ping. Quando você inclui processos, registra também se a captura de disco e rede já estava ativa ou aguardava uma nova tentativa. Os dados disponíveis dependem das permissões e do hardware.
 
 Uma tarefa em segundo plano acrescenta linhas em UTF-8 com colunas separadas por tabulações. Ela descarrega os buffers a cada segundo e ao encerrar a sessão. Fechar o programa também drena a fila. Uma interrupção abrupta pode deixar o arquivo parcial. Sem a linha `# Fim`, a sessão pode estar em andamento ou incompleta.
 
-#### Analisador de Telemetria
+</details>
 
-**Logs → Analisar logs** abre uma janela independente do próprio ARGOS. O painel continua monitorando. O analisador acompanha o tema do menu rápido. Na barra lateral, escolha **Abrir log** para outra sessão e **Atualizar** para incorporar novas linhas de uma coleta em andamento. O leitor usa apenas linhas completas. O gráfico resume os pontos para exibição e calcula as estatísticas a partir das leituras originais.
+### Analisador de Telemetria
+
+Em **Logs → Analisar logs**, o ARGOS abre uma janela no mesmo tema do menu e mantém o painel coletando. Use **Abrir log** para escolher o `log.txt` de outra sessão. Durante uma coleta, clique em **Atualizar** para ler as novas linhas completas.
+
+[![Analisador no tema escuro com CPU, GPU e FPS sobrepostos, eventos de processos à esquerda e maiores consumidores abaixo do gráfico](docs/screenshots/analisador.png)](docs/screenshots/analisador.png)
+
+**Como investigar a queda de FPS do exemplo**
+
+1. Clique na curva verde às **20:15:31**. O jogo registra **47,77 FPS** no eixo direito. No eixo esquerdo, o uso da CPU chega a **87,92%** e a atividade da GPU cai para **37,53%**.
+2. Confira a **Linha do tempo**. O processo `Captura.exe` abriu às **20:15:21**, dez segundos antes do ponto selecionado.
+3. Em **Maiores consumidores até o cursor**, `Jogo.exe` usa **38,68%** da CPU e `Captura.exe` usa **36,05%**. Compare o trecho anterior à abertura com o período após o fechamento às **20:15:44.400**. A coincidência indica o que investigar. Para testar a hipótese, repita a mesma cena com e sem a captura.
+
+<details>
+<summary>Selecionar um processo, navegar na linha do tempo e ampliar um trecho</summary>
 
 - Escolha **Sistema** e uma métrica para consultar um sensor. Selecione um executável com seu PID para ver CPU, RAM, GPU, VRAM, disco ou rede desse processo.
 - Selecione um processo e posicione o cursor em um momento em que ele estava ativo. O rodapé mostra o pai, a hora de criação e os serviços. Quando o Windows fornece os contadores, as opções de VRAM incluem a soma e cada adaptador identificado no log.
 - Clique no gráfico ou em um evento da linha do tempo para mudar o cursor. Confira a hora de cada ranking, que pode ser anterior ao cursor. Os líderes representam o consumo agregado por executável. Passe o mouse sobre uma linha para consultar os nomes abreviados no rodapé.
 - Arraste no gráfico para selecionar um trecho. A roda do mouse e os botões de zoom ajustam o intervalo. **Tudo** recupera a sessão inteira. A roda sobre a linha do tempo percorre os eventos. Se a lista atingir 8.192 eventos, amplie o trecho de interesse.
-- Abra **Comparar** e marque cada mostrador que deseja sobrepor. Use as categorias e a busca por nome, origem ou unidade. Confira a origem para distinguir, por exemplo, a leitura de cada disco. A lista **No gráfico** mantém a seleção visível durante a busca.
-- Clique em um mostrador de **No gráfico** para torná-lo o principal ou no **×** para removê-lo. Ao comparar um aplicativo com o sistema, a métrica do processo é a principal. **Aplicar** confirma a seleção e mantém o período e o cursor. **Cancelar** descarta as mudanças. Para ver uma única curva, deixe só um mostrador marcado.
-- O gráfico aceita até seis curvas e duas escalas. Rede e disco podem usar eixos separados em Mbps e MiB/s. **Mostrar taxas em MB/s** coloca as taxas no mesmo eixo. A conversão é automática quando libera o segundo eixo para outra unidade, como %. Ela vale apenas para o gráfico.
-- Clique no nome de uma curva na legenda para ocultá-la ou exibi-la. Passe o mouse sobre a legenda para ver a origem, a hora da leitura e as estatísticas na unidade original. Cada sensor usa a hora de suas próprias amostras. O cursor informa a diferença máxima entre o instante selecionado e as leituras exibidas.
-- **Exportar intervalo → Série CSV** salva a série principal na unidade original, no período escolhido, com hora, milissegundos, origem, unidade, valor e estado. Use UTF-8, delimitador ponto e vírgula e vírgula decimal na planilha.
 
-#### Compartilhar com um agente de IA
+O gráfico resume os pontos para exibição. As estatísticas usam as leituras originais.
 
-Selecione o período e a métrica de interesse e clique em **Exportar intervalo → Resumo para IA**. O arquivo `analise-ia.txt` inclui o guia de interpretação, o inventário, a integridade da sessão, estatísticas por série e até 24 faixas de tempo da série em foco. O filtro de PID restringe a tendência e os eventos da linha do tempo próximos ao cursor e aos extremos. Os rankings e destaques automáticos consideram o período selecionado inteiro. O resumo omite os campos opcionais de caminho e opções de execução.
+</details>
+
+### Comparar mostradores
+
+Clique em **Comparar** e escolha cada mostrador do mesmo log. O gráfico aceita **até seis curvas e duas escalas**. Cada curva recebe uma cor. Para reproduzir o exemplo, marque **Uso da CPU**, **Atividade da GPU** e **FPS do aplicativo**. Confira a origem e o PID para escolher o jogo correto.
+
+[![Seletor Comparar com busca, categorias e três mostradores selecionados. O eixo esquerdo usa porcentagem e o direito usa FPS](docs/screenshots/comparar-mostradores.png)](docs/screenshots/comparar-mostradores.png)
+
+- **Encontrar uma leitura.** Filtre por categoria ou busque por nome, origem ou unidade. A lista **No gráfico** mantém as escolhas visíveis enquanto você pesquisa.
+- **Escolher a principal.** Clique no mostrador em **No gráfico**. Ao comparar um aplicativo com o sistema, a métrica do processo é a principal. Use **×** para remover uma curva ou deixe uma só marcada para voltar à visualização individual.
+- **Confirmar a seleção.** **Aplicar** preserva o período e o cursor. **Cancelar** descarta as alterações. No gráfico, clique na legenda para ocultar ou exibir uma curva. Passe o mouse sobre ela para ver a origem, a hora e as estatísticas na unidade original.
+- **Conferir os horários.** Cada sensor pode ter um intervalo de coleta diferente. O cursor informa a diferença máxima entre o instante selecionado e as leituras exibidas. Confira também a hora de cada ranking.
+
+<details>
+<summary>Exemplo em tema claro · Leitura de disco e upload em MB/s com CPU em %</summary>
+
+Rede e disco podem ocupar eixos separados em Mbps e MiB/s. Ative **Mostrar taxas em MB/s** para colocá-los no mesmo eixo. O ARGOS faz essa conversão automaticamente quando precisa do segundo eixo para outra unidade. A conversão vale apenas para o gráfico.
+
+[![Analisador no tema claro com leitura do SSD e upload em MB/s à esquerda e uso da CPU em porcentagem à direita](docs/screenshots/rede-disco-cpu.png)](docs/screenshots/rede-disco-cpu.png)
+
+</details>
+
+### Exportar para uma planilha
+
+Arraste no gráfico para selecionar o intervalo e use **Exportar intervalo → Série CSV**. O arquivo `serie.csv` contém **somente a série principal**, na unidade original, com hora, milissegundos, origem, unidade, valor e estado. Para exportar outra curva, torne-a principal em **Comparar**. Na planilha, use UTF-8, delimitador ponto e vírgula e vírgula decimal.
+
+### Compartilhar com um agente de IA
+
+Selecione o intervalo e a métrica de interesse. Em **Exportar intervalo → Resumo para IA**, salve `analise-ia.txt`. O arquivo inclui um guia de interpretação, inventário, dados de integridade da sessão, estatísticas e até 24 faixas de tempo da série em foco. Você escolhe o agente e envia o arquivo por conta própria.
+
+> **Privacidade.** Revise nomes de programas, identificadores e destinos de rede antes de compartilhar. O resumo omite os campos opcionais de caminho e opções de execução. Mesmo no modo **Apenas sensores**, a origem de uma métrica pode identificar uma interface, um PID ou um destino de ping.
+
+Descreva o sintoma e indique o horário aproximado. Se precisar investigar cada amostra, inclua o CSV da série ou o `log.txt` com as regras de leitura e a linha do tempo.
+
+**Exemplo de pergunta para a sessão de demonstração**
+
+> O FPS caiu por volta das 20:15:31. Como variaram CPU, GPU e consumo por processo antes, durante e depois da queda? Aponte lacunas nas leituras, separe observações de hipóteses e sugira um teste para confirmar a causa.
+
+<details>
+<summary>Como interpretar os indicadores do resumo</summary>
+
+O filtro de PID restringe a tendência e os eventos da linha do tempo próximos ao cursor e aos extremos. Os rankings e destaques automáticos consideram o período selecionado inteiro.
 
 - **Perfis** mostram até 16 instâncias de processos, priorizando a seleção, o ARGOS, os aplicativos acompanhados em FPS e os principais consumidores. Cada perfil usa o trecho em que a instância foi observada. As temperaturas são do sistema durante esse trecho.
 - **Consumo do ARGOS** mostra a média e o pico de CPU e RAM privada residente do processo principal quando a coleta inclui processos. O serviço de temperatura fica de fora. O log registra o PID do coletor. Para sessões anteriores, o resumo identifica o executável pelo nome apenas quando há um único candidato.
@@ -186,16 +279,18 @@ Selecione o período e a métrica de interesse e clique em **Exportar intervalo 
 - **Latência** separa o RTT TCP das sondas ICMP em `rede_método`. A taxa de resposta ICMP divide as respostas pela soma de respostas e expirações registradas. As esperas, os erros locais e as medições pendentes ficam fora desse cálculo. Consulte `rede_alvo` para comparar médias e cobertura por destino. Quando há vários destinos ou métodos, o relatório omite a média conjunta e as faixas agregadas da série de ping.
 - **Confiança do ping** estima a representatividade das amostras para cada destino. Sem respostas, o resultado é `sem medição`. Menos de 10 leituras válidas ou cobertura inferior a 80% indicam confiança baixa. Alta exige pelo menos 30 respostas ICMP, 95% de cobertura e um único trecho. As demais medições com método conhecido recebem confiança moderada. Sem método, a confiança fica indeterminada. O painel considera o trecho atual e o relatório considera o recorte. Mesmo uma boa amostra pode pertencer a uma conexão auxiliar.
 - **Volumes por dispositivo** estimam download e upload em MB e leitura e escrita em MiB. Cada taxa se aplica ao intervalo desde a leitura válida anterior. Se uma das bordas do recorte cair entre duas leituras, o relatório soma apenas a fração sobreposta, inclusive para a energia em Wh. O gráfico e o CSV mantêm apenas os pontos do recorte. Ausências e saltos acima de 5 s interrompem a soma. O relatório mostra o tempo coberto. Nos rankings por processo, cobertura temporal abaixo de 80% recebe um aviso de resultado parcial.
-
 - **P95 e P99** indicam os valores que pelo menos 95% e 99% das leituras válidas, respectivamente, ficaram sem ultrapassar. Uma faixa como `13.47..13.49` delimita o percentil quando o ARGOS agrupou os valores para limitar o uso de memória.
 - **Tempo em alta** soma os intervalos entre leituras consecutivas no limiar ou acima dele, com distância máxima de 2 s. O relatório mostra o limiar, a quantidade de leituras, a duração total e o maior trecho contínuo. Um pico isolado conta como uma leitura e zero milissegundos. Os limites de referência, como 90% de CPU ou 80 °C, servem para localizar trechos de interesse.
 - **Consumo acumulado** mostra até cinco líderes por recurso, considerando inclusive processos que nunca apareceram nos três primeiros a cada instante. CPU e GPU usam segundos equivalentes a 100%, RAM e VRAM usam a média ponderada no tempo coberto, disco usa MiB e rede usa MB. O cálculo considera o intervalo que termina em cada leitura, descarta falhas e saltos acima de 5 s e não extrapola o final do recorte. O ranking de GPU mantém as instâncias separadas, pois os motores podem funcionar em paralelo.
 
-Entregue o resumo ao agente de sua preferência e descreva o sintoma e o horário aproximado. Para investigar cada amostra, inclua o CSV da série ou o próprio `log.txt`, que contém as regras de leitura e a linha do tempo. Os arquivos ficam no computador. Revise nomes de programas, identificadores e destinos de rede antes de compartilhar. Mesmo no modo **Apenas sensores**, a origem de uma métrica pode identificar uma interface, um PID ou um destino de ping.
+</details>
 
-#### Como ler os dados brutos
+### Como ler os dados brutos
 
 Use a coluna `ms` para ordenar as amostras e correlacionar eventos, inclusive à meia-noite. Os lotes podem chegar fora de ordem. Cada linha `apps` inicia um ciclo. `presente` indica que o processo já estava ativo. `abriu` e `fechou` marcam a primeira observação da mudança. Processos curtos podem passar despercebidos. O menu mantém os últimos 64 eventos.
+
+<details>
+<summary>Formato das linhas, amostras agrupadas, rede e consumo por processo</summary>
 
 No esquema 6, a coluna final de um sensor pode agrupar estados ou números idênticos, inclusive zeros. Os deslocamentos em milissegundos partem sempre da primeira leitura. Uma linha em `1000` com `201,406` representa leituras em `1000`, `1201` e `1406` ms. O visualizador e o CSV recuperam cada horário. Valores de apresentação e da rede do aplicativo continuam individuais. A gravação descarrega os grupos a cada segundo e mantém o arquivo legível durante a coleta. Use o analisador da versão 0.6.0 ou posterior para ler os novos arquivos.
 
@@ -212,6 +307,8 @@ O campo `PPID` identifica o processo pai e `criação_UTC` indica quando o Windo
 A linha `app` traz os valores iniciais ou alterados por PID. Um PID ativo sem linha no ciclo mantém o estado anterior. Reinicie o estado se o PID for reutilizado. Um ponto mantém o valor anterior do campo, seja por repetição exata ou por falta de uma nova coleta daquele recurso. Um traço indica ausência de leitura. Conte a amostra de cada recurso nos ciclos com `top` correspondente. Estados como **sem permissão** ficam fora das médias. O zero é uma leitura válida.
 
 A última coluna de `app` usa `LUID/índice_físico=MiB` para a VRAM dedicada por adaptador. Cruze o LUID com a linha de GPU do inventário da mesma sessão. Cada lista substitui a anterior, `.` mantém a distribuição e `-` limpa os dados. A atribuição do Windows a processos pode divergir do uso físico indicado pelo driver de uma placa.
+
+</details>
 
 ## Métricas e permissões
 
