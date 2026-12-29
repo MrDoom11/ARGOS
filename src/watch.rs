@@ -19,6 +19,8 @@ use crate::gpu::{self, GpuInfo, Inventory, Selection, Vendor};
 use crate::gpu_video;
 use crate::network::{self, Interface};
 use crate::nvml::{Device as NvmlDevice, Error as NvmlError, GPM_METRICS, GpmSampler};
+use crate::power;
+use crate::recording::{Batch, FailurePhase, Metric, Producer, Route};
 use crate::storage;
 use crate::storage_worker;
 use crate::system::{self, SystemSampler};
@@ -37,15 +39,16 @@ const SNAPSHOT_INTERVAL: Duration = FASTEST_GUI_INTERVAL;
 const BYTES_PER_MIB: f64 = 1_048_576.0;
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 const PERCENT_AXIS: Axis = Axis::Fixed(100.0);
-const GPU_SENSORS: [Sensor; 16] = [
+pub(crate) const TEMPERATURE_AXIS_MAX: f64 = 100.0;
+const GPU_SENSORS: [Sensor; 19] = [
     (
         "gpu-temperature",
         "Temperatura da GPU",
         " °C",
-        Axis::Fixed(100.0),
+        Axis::Fixed(TEMPERATURE_AXIS_MAX),
     ),
     ("gpu-power", "Potência da GPU", " W", Axis::Power),
-    ("vram-used", "VRAM usada", " MiB", Axis::Vram),
+    ("vram-used", "VRAM física usada", " MiB", Axis::Vram),
     ("vram-total", "VRAM total", " MiB", Axis::Vram),
     ("vram-free", "VRAM livre", " MiB", Axis::Vram),
     ("gpu-activity", "Atividade da GPU", "%", PERCENT_AXIS),
@@ -94,6 +97,24 @@ const GPU_SENSORS: [Sensor; 16] = [
     ),
     ("gpu-pcie-rx", "PCIe RX", " MiB/s", Axis::Fixed(1.0)),
     ("gpu-pcie-tx", "PCIe TX", " MiB/s", Axis::Fixed(1.0)),
+    (
+        "intel-video-encode",
+        "Codificação de vídeo da GPU (Intel)",
+        "%",
+        PERCENT_AXIS,
+    ),
+    (
+        "intel-video-decode",
+        "Decodificação de vídeo da GPU (Intel)",
+        "%",
+        PERCENT_AXIS,
+    ),
+    (
+        "intel-video-codec",
+        "Uso do motor de vídeo da GPU (Intel)",
+        "%",
+        PERCENT_AXIS,
+    ),
 ];
 const GPU_VIDEO_SENSORS: [Sensor; 3] = [
     (
@@ -171,7 +192,7 @@ const CPU_SENSORS: [Sensor; 2] = [
         "cpu-temperature",
         "Temperatura da CPU",
         " °C",
-        Axis::Fixed(100.0),
+        Axis::Fixed(TEMPERATURE_AXIS_MAX),
     ),
     (
         "cpu-power",
@@ -206,14 +227,27 @@ const CUSTOM_QUALITY: [Sensor; 2] = [
 ];
 const APP_SENSORS: [Sensor; RESOURCES.len()] = [
     ("apps-ram", "RAM por app", " MiB", Axis::SharedMemory),
-    ("apps-vram", "VRAM por app", " MiB", Axis::Vram),
+    ("apps-vram", "VRAM atribuída por app", " MiB", Axis::Vram),
     ("apps-cpu", "CPU por app", "%", PERCENT_AXIS),
     ("apps-gpu", "GPU por app", "%", PERCENT_AXIS),
     ("apps-disk", "Disco por app", " MiB/s", Axis::Fixed(1.0)),
     ("apps-network", "Rede por app", " Mbps", Axis::Fixed(1.0)),
 ];
 pub(crate) const APP_START: usize = CUSTOM_LOSS + 1;
+pub(crate) fn app_metric(resource: apps::Resource) -> (&'static str, &'static str) {
+    let (key, _, unit, _) = APP_SENSORS[resource as usize];
+    (key, unit)
+}
 pub(crate) const APP_INDICES: std::ops::Range<usize> = APP_START..APP_START + APP_SENSORS.len();
+const POWER_START: usize = APP_INDICES.end;
+pub(crate) const BATTERY_INDICES: std::ops::Range<usize> =
+    POWER_START..POWER_START + power::CHARGER;
+pub(crate) const CHARGER_INDICES: std::ops::Range<usize> =
+    BATTERY_INDICES.end..POWER_START + power::COUNT;
+pub(crate) const POWER_SOURCE: &str = "Energia / Windows";
+fn power_sensors() -> [Sensor; power::COUNT] {
+    power::SENSORS.map(|(key, name, unit, top)| (key, name, unit, Axis::Fixed(top)))
+}
 
 pub(crate) const STORAGE_SENSOR_COUNT: usize = 6;
 pub(crate) const STORAGE_SENSORS: [(&str, &str, &str); STORAGE_SENSOR_COUNT] = [
@@ -233,6 +267,7 @@ const STORAGE_METRIC_BITS: [u8; STORAGE_SENSOR_COUNT] = [
     storage::WRITE_LATENCY,
 ];
 const GPM_COUNT: usize = GPM_METRICS.len();
+const GPM_MASK: u32 = ((1 << GPM_COUNT) - 1) << GPU_SENSORS.len();
 pub(crate) const GPU_TEMPERATURE_INDEX: usize = 0;
 pub(crate) const GPU_POWER_INDEX: usize = 1;
 pub(crate) const VRAM_USED_INDEX: usize = 2;
@@ -243,6 +278,7 @@ const GPU_SHARED_MEMORY_INDEX: usize = 11;
 pub(crate) const GPU_LIMIT_START: usize = GPU_SHARED_MEMORY_INDEX + 1;
 pub(crate) const PCIE_RX: usize = GPU_LIMIT_START + 2;
 pub(crate) const PCIE_TX: usize = PCIE_RX + 1;
+const INTEL_VIDEO: usize = PCIE_TX + 1;
 pub(crate) const GPU_ACTIVITY_INDEX: usize = 5;
 pub(crate) const GPM_FP32_INDEX: usize = GPU_SENSORS.len();
 pub(crate) const GPM_TENSOR_INDEX: usize = GPM_FP32_INDEX + 1;
@@ -273,6 +309,7 @@ pub(crate) const CUSTOM_LOSS: usize = CUSTOM_JITTER + 1;
 pub(crate) const CUSTOM_METRICS: [usize; 3] = [CUSTOM_PING_INDEX, CUSTOM_JITTER, CUSTOM_LOSS];
 const GPU: &str = "GPU / NVML";
 const RADEON: &str = "GPU / AMD ADLX";
+const INTEL: &str = "GPU / Intel · Windows";
 const GPM: &str = "GPM / NVML";
 const GPU_VIDEO: &str = "Vídeo da GPU / Windows";
 const SYSTEM: &str = "Sistema / Windows";
@@ -284,6 +321,59 @@ const NETWORK: &str = "Interface de rede / Windows";
 const STORAGE: &str = "Armazenamento / Windows";
 // A chave persistida independe da tradução e da ordem de exibição do sensor.
 type Sensor = (&'static str, &'static str, &'static str, Axis);
+
+// Capture at the source, before history expiry, display throttling, or the
+// insertion of synthetic gaps. A late ETW batch keeps its original timestamps.
+#[derive(Default)]
+struct LogBuffer(Vec<Metric>, Option<Route>);
+
+impl LogBuffer {
+    fn group<const N: usize>(
+        &mut self,
+        at: Instant,
+        source: impl Into<Arc<str>>,
+        sensors: &[Sensor; N],
+        values: [Reading; N],
+        mask: u32,
+    ) {
+        let source = source.into();
+        for (i, (&(key, _, unit, _), reading)) in sensors.iter().zip(values).enumerate() {
+            if mask & (1 << i) != 0 {
+                self.0.push(Metric {
+                    detail: None,
+                    at,
+                    source: source.clone(),
+                    key,
+                    unit,
+                    reading,
+                });
+            }
+        }
+    }
+
+    fn ping(
+        &mut self,
+        at: Instant,
+        source: Arc<str>,
+        rtt: Reading,
+        quality: [Option<f64>; 2],
+        custom: bool,
+    ) {
+        let (ping, other) = if custom {
+            (CUSTOM_PING_SENSORS, CUSTOM_QUALITY)
+        } else {
+            (GAME_LATENCY_SENSORS, GAME_QUALITY)
+        };
+        self.group(at, source.clone(), &ping, [rtt], 1);
+        self.group(
+            at,
+            source,
+            &other,
+            quality.map(|v| v.map_or(Reading::Unavailable, Reading::Value)),
+            3,
+        );
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Axis {
@@ -343,6 +433,8 @@ impl AxisLimits {
             limits.memory_clock = axis_limit(memory_clock, limits.memory_clock);
         } else if let Some(GpuSource::Radeon(sampler)) = device {
             limits.vram = axis_limit(sampler.total_vram_mib(), limits.vram);
+        } else if let Some(GpuSource::Intel(sampler)) = device {
+            limits.vram = axis_limit(sampler.total, limits.vram);
         }
         limits
     }
@@ -372,7 +464,7 @@ fn gpm_sensors() -> [Sensor; GPM_COUNT] {
         .map(|metric| (metric.key, metric.name, "%", PERCENT_AXIS))
 }
 
-pub(crate) fn sensor_catalog() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn sensor_definitions() -> impl Iterator<Item = Sensor> {
     GPU_SENSORS
         .into_iter()
         .chain(gpm_sensors())
@@ -386,7 +478,19 @@ pub(crate) fn sensor_catalog() -> impl Iterator<Item = (&'static str, &'static s
         .chain(GAME_QUALITY)
         .chain(CUSTOM_QUALITY)
         .chain(APP_SENSORS)
-        .map(|(key, _, unit, _)| (key, unit))
+        .chain(power_sensors())
+}
+
+pub(crate) fn sensor_catalog() -> impl Iterator<Item = (&'static str, &'static str)> {
+    sensor_definitions().map(|(key, _, unit, _)| (key, unit))
+}
+
+pub(crate) fn sensor_label(key: &str) -> &str {
+    sensor_definitions()
+        .map(|(id, name, _, _)| (id, name))
+        .chain(STORAGE_SENSORS.into_iter().map(|(id, name, _)| (id, name)))
+        .find_map(|(id, name)| (id == key).then_some(name))
+        .unwrap_or(key)
 }
 
 #[derive(Clone, Copy)]
@@ -412,6 +516,13 @@ pub(crate) struct MetricSnapshot {
     pub(crate) interval: Duration,
     pub(crate) axis_max: f64,
     pub(crate) points: Vec<MetricPoint>,
+}
+
+impl MetricSnapshot {
+    pub(crate) fn signed_battery_flow(&self) -> bool {
+        self.source == POWER_SOURCE
+            && (self.name == power::SENSORS[2].1 || self.name == power::SENSORS[3].1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -489,13 +600,18 @@ pub(crate) struct GpuSnapshot {
 impl GpuSnapshot {
     pub(crate) fn encoder_index(&self) -> Option<usize> {
         // Some Radeon drivers report a combined video engine instead of encode/decode.
-        [NVIDIA_MEDIA_FIRST, GPU_VIDEO_START, GPU_VIDEO_START + 2]
-            .into_iter()
-            .find(|&id| self.has_sensor(id))
+        [
+            NVIDIA_MEDIA_FIRST,
+            INTEL_VIDEO,
+            GPU_VIDEO_START,
+            GPU_VIDEO_START + 2,
+        ]
+        .into_iter()
+        .find(|&id| self.has_sensor(id))
     }
 
     pub(crate) fn decoder_index(&self) -> Option<usize> {
-        [NVIDIA_DECODE_INDEX, GPU_VIDEO_START + 1]
+        [NVIDIA_DECODE_INDEX, INTEL_VIDEO + 1, GPU_VIDEO_START + 1]
             .into_iter()
             .find(|&id| self.has_sensor(id))
     }
@@ -505,6 +621,7 @@ impl GpuSnapshot {
             return self.gpu_video_support[index - GPU_VIDEO_START];
         }
         match self.index {
+            GpuIndex::Intel(_) => source_has_metric(INTEL, index),
             GpuIndex::Radeon(_) => {
                 source_has_metric(RADEON, index)
                     && !(GPU_SENSORS.len()..GPU_VIDEO_START).contains(&index)
@@ -543,6 +660,7 @@ struct Publication {
 }
 
 struct WindowFeed {
+    recording: Mutex<Option<Producer>>,
     publication: Mutex<Publication>,
     requested: AtomicBool,
     interval_ms: AtomicU32,
@@ -552,6 +670,7 @@ struct WindowFeed {
     cpu_metrics: AtomicU8,
     diagnostics: AtomicU8,
     apps: AtomicU8,
+    power: AtomicU32,
     game_latency_enabled: AtomicBool,
     custom_ping_targets: Mutex<Arc<[String]>>,
     network_settings: Mutex<NetworkSettings>,
@@ -591,19 +710,24 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
+    #[cfg(test)]
     pub(crate) fn start(
         gpus: Vec<Selection>,
         interval_ms: u32,
         cpu_metrics: CpuMetrics,
         gpu_history_mask: u32,
     ) -> Result<Self, String> {
+        Self::idle(gpus, interval_ms, cpu_metrics).start_configured(gpu_history_mask)
+    }
+
+    pub(crate) fn start_configured(mut self, gpu_history_mask: u32) -> Result<Self, String> {
+        let interval_ms = self.feed.interval_ms.load(Ordering::Relaxed);
         if !GUI_INTERVALS_MS.contains(&interval_ms) {
             return Err(format!("intervalo de coleta inválido: {interval_ms} ms"));
         }
-        let mut monitor = Self::idle(gpus, interval_ms, cpu_metrics);
-        monitor.set_gpu_history_mask(gpu_history_mask);
-        let worker_feed = Arc::clone(&monitor.feed);
-        let stop = Arc::clone(&monitor.stopped);
+        self.set_gpu_history_mask(gpu_history_mask);
+        let worker_feed = Arc::clone(&self.feed);
+        let stop = Arc::clone(&self.stopped);
         let interval = Duration::from_millis(u64::from(interval_ms));
         let options = WatchOptions {
             gpus: Vec::new(),
@@ -618,12 +742,13 @@ impl Monitor {
                 let _ = collect(options, Sink::Window(worker_feed), &stop);
             })
             .map_err(|error| format!("falha ao iniciar a coleta ({error})"))?;
-        monitor.worker = Some(worker);
-        Ok(monitor)
+        self.worker = Some(worker);
+        Ok(self)
     }
 
     pub(crate) fn idle(gpus: Vec<Selection>, interval_ms: u32, cpu_metrics: CpuMetrics) -> Self {
         let feed = Arc::new(WindowFeed {
+            recording: Mutex::default(),
             publication: Mutex::new(Publication {
                 window: HistoryWindow::new(MAX_HISTORY_WINDOW),
                 latest: None,
@@ -636,6 +761,7 @@ impl Monitor {
             cpu_metrics: AtomicU8::new(cpu_metrics.bits()),
             diagnostics: AtomicU8::new(0),
             apps: AtomicU8::new(0),
+            power: AtomicU32::new(0),
             game_latency_enabled: AtomicBool::new(false),
             custom_ping_targets: Mutex::default(),
             network_settings: Mutex::default(),
@@ -646,6 +772,11 @@ impl Monitor {
             stopped: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
+    }
+
+    pub(crate) fn set_recording(&self, producer: Option<Producer>) {
+        *self.feed.recording.lock().unwrap() = producer;
+        self.wake();
     }
 
     pub(crate) fn set_diagnostics(&self, active: impl Fn(usize) -> bool) {
@@ -666,7 +797,11 @@ impl Monitor {
             .filter(|r| active(APP_START + *r as usize))
             .fold(0, |mask, r| mask | r.bit());
         let changed = self.feed.apps.swap(apps, Ordering::Relaxed) != apps;
-        if self.feed.diagnostics.swap(mask, Ordering::Relaxed) != mask || changed {
+        let power = (0..power::COUNT).fold(0, |bits, i| {
+            bits | (u32::from(active(POWER_START + i)) << i)
+        });
+        let power_changed = self.feed.power.swap(power, Ordering::Relaxed) != power;
+        if self.feed.diagnostics.swap(mask, Ordering::Relaxed) != mask || changed || power_changed {
             self.wake();
         }
     }
@@ -877,12 +1012,13 @@ impl<const N: usize> Group<N> {
         start: Instant,
         collect: impl FnOnce() -> Frame<N>,
     ) -> Option<(Duration, Frame<N>)> {
-        if Instant::now() < self.cadence.deadline() {
+        let started = Instant::now();
+        if started < self.cadence.deadline() {
             return None;
         }
         let frame = collect();
         let captured = Instant::now();
-        self.cadence.complete(captured);
+        self.cadence.complete_poll(started, captured);
         self.history.push(
             captured,
             StoredFrame {
@@ -948,14 +1084,37 @@ struct FrameMonitor {
     requires_admin: bool,
 }
 
+// Keep a Windows handle, not just a PID. Both FPS and ping must stop when
+// the selected instance exits, even if the panel itself still has focus.
+struct TrackedProcess {
+    pid: u32,
+    handle: io::Result<frames::ProcessTarget>,
+}
+
+impl TrackedProcess {
+    fn ended(&self) -> bool {
+        match &self.handle {
+            Ok(handle) => !handle.is_running(),
+            Err(e) => {
+                e.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct DashboardReadings {
+    power: Option<PowerMonitor>,
+    power_retry: Option<Instant>,
     gpu_history_mask: u32,
     gpu_devices: Arc<[GpuInfo]>,
     gpu_selections: Vec<Selection>,
     frames: Option<FrameMonitor>,
+    standby_frames: Option<FrameSampler>,
     frame_target: FrameTarget,
-    foreground_pid: Option<u32>,
+    tracked: Option<TrackedProcess>,
+    fixed_ended: bool,
     cpu: Option<CpuMonitor>,
     game_latency: Option<GameLatencyMonitor>,
     custom_ping: Option<CustomPingMonitor>,
@@ -964,7 +1123,167 @@ struct DashboardReadings {
     apps: apps::Monitor,
 }
 
+struct PowerMonitor {
+    reader: power::Worker,
+    group: Group<{ power::COUNT }>,
+}
+
 impl DashboardReadings {
+    fn collect_power(&mut self, mask: u32, log: Option<&mut LogBuffer>) -> bool {
+        if mask == 0 {
+            self.power_retry = None;
+            return self.power.take().is_some();
+        }
+        let now = Instant::now();
+        if self.power_retry.is_some_and(|next| now < next) {
+            return false;
+        }
+        if self.power_retry.take().is_some()
+            || self.power.as_ref().is_none_or(|p| !p.reader.matches(mask))
+        {
+            let Some(reader) = power::Worker::start(mask) else {
+                self.power_retry = Some(now + Duration::from_secs(5));
+                return false;
+            };
+            if let Some(p) = &mut self.power
+                && p.reader.matches(mask)
+            {
+                p.reader = reader;
+            } else {
+                self.power = Some(PowerMonitor {
+                    reader,
+                    group: Group::new(now, power::PERIOD, power::PERIOD),
+                });
+            }
+        }
+        let Some(p) = &mut self.power else {
+            return false;
+        };
+        let (at, readings) = match p.reader.poll() {
+            Ok(sample) => sample,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // Mark one gap, retain the trace and restart off the hot path.
+                self.power_retry = Some(now + Duration::from_secs(5));
+                (now, [None; power::COUNT])
+            }
+        };
+        let values = readings.map(|v| v.map_or(Reading::Unavailable, Reading::Value));
+        p.group.history.push(
+            at,
+            StoredFrame {
+                frame: values.into(),
+                interval: power::PERIOD,
+            },
+        );
+        if let Some(log) = log {
+            log.group(at, POWER_SOURCE, &power_sensors(), values, mask);
+        }
+        true
+    }
+
+    // Acquire the sessions requested by the panel before driver discovery.
+    // A log can add resources later but does not own the panel's sessions.
+    fn prepare_traces(&mut self, feed: &WindowFeed, interval: Duration) {
+        let ping = feed.game_latency_enabled.load(Ordering::Relaxed);
+        if ping {
+            self.game_latency = Some(GameLatencyMonitor::new(interval));
+        }
+        self.apps
+            .prepare(feed.apps.load(Ordering::Relaxed), interval);
+        self.select_process(feed.frame_target(), ping, frames::foreground_pid, interval);
+        if let Some(latency) = &mut self.game_latency {
+            latency.configure(true, self.tracked.as_ref().map(|app| app.pid), None);
+        }
+    }
+
+    fn log_context(&self, output: &Producer, uptime: Duration) {
+        let fps = self
+            .frames
+            .as_ref()
+            .map(|f| &f.sampler)
+            .or(self.standby_frames.as_ref())
+            .map_or("inativa", FrameSampler::log_state);
+        let ping = self
+            .game_latency
+            .as_ref()
+            .filter(|p| p.enabled)
+            .and_then(|p| p.sampler.as_ref())
+            .map_or("inativa", game_network::Monitor::log_state);
+        output.send(Batch::Context(
+            "monitoramento",
+            format!(
+                "painel iniciado há {} ms · FPS {fps} · descoberta de ping {ping}",
+                uptime.as_millis()
+            ),
+        ));
+    }
+
+    fn select_process(
+        &mut self,
+        target: FrameTarget,
+        latency: bool,
+        foreground: impl FnOnce() -> Option<u32>,
+        interval: Duration,
+    ) -> bool {
+        let changed = self.frame_target != target;
+        if changed {
+            self.fixed_ended = false;
+        }
+        let previous = self.tracked.as_ref().map(|app| app.pid);
+        let mode = if latency && target == FrameTarget::Off {
+            FrameTarget::Foreground
+        } else {
+            target
+        };
+        let requested = if self.fixed_ended {
+            None
+        } else {
+            mode.resolve(if changed { None } else { previous }, foreground)
+        };
+        if previous != requested {
+            self.tracked = requested.map(|pid| TrackedProcess {
+                pid,
+                handle: frames::ProcessTarget::open(pid),
+            });
+        }
+        let ended = self.tracked.as_ref().is_some_and(TrackedProcess::ended);
+        if ended {
+            self.tracked = None;
+            self.fixed_ended = matches!(target, FrameTarget::Process(_));
+        }
+        let standby = target == FrameTarget::Foreground
+            && self.tracked.as_ref().is_none_or(|app| app.handle.is_err());
+        if !changed && previous == requested && !ended && standby == self.standby_frames.is_some() {
+            if let Some(sampler) = &mut self.standby_frames {
+                sampler.retry_if_due();
+            }
+            return false;
+        }
+        self.frame_target = target;
+        if !ended
+            && previous == requested
+            && target != FrameTarget::Off
+            && self.frames.is_some()
+            && standby == self.standby_frames.is_some()
+        {
+            return true;
+        }
+        let mut old = self.frames.take().map(|f| f.sampler);
+        if standby {
+            self.standby_frames
+                .get_or_insert_with(|| FrameSampler::standby(old.take()));
+        } else {
+            old = self.standby_frames.take().or(old);
+        }
+        if target != FrameTarget::Off
+            && let Some(app) = &self.tracked
+        {
+            self.frames = Some(FrameMonitor::new(app, interval, old));
+        }
+        true
+    }
+
     // Run after polling, before publishing. This covers newly discovered devices,
     // delayed batches and inactive series even while the panel is hidden.
     fn retain_history(
@@ -975,6 +1294,9 @@ impl DashboardReadings {
         gpus: &mut [GpuMonitor],
     ) -> bool {
         let mut changed = system.history.retain_window(now, window);
+        if let Some(power) = &mut self.power {
+            changed |= power.group.history.retain_window(now, window);
+        }
         for gpu in gpus {
             changed |= gpu.group.history.retain_window(now, window);
             if let Some(gpm) = &mut gpu.gpm {
@@ -1040,7 +1362,12 @@ impl StorageMonitor {
         })
     }
 
-    fn poll(&mut self, selection: StorageSelection, interval: Duration) -> bool {
+    fn poll(
+        &mut self,
+        selection: StorageSelection,
+        interval: Duration,
+        mut log: Option<&mut LogBuffer>,
+    ) -> bool {
         let mut changed = self.interval != interval;
         if changed {
             self.interval = interval;
@@ -1089,6 +1416,28 @@ impl StorageMonitor {
                             .map_or(Reading::Unavailable, Reading::Value)
                     })
                 });
+                if let Some(log) = &mut log {
+                    let source = self
+                        .volumes
+                        .iter()
+                        .find(|(id, _)| *id == observation.id)
+                        .map_or_else(
+                            || Arc::from(observation.id.as_str()),
+                            |(_, name)| name.clone(),
+                        );
+                    for ((key, _, unit), reading) in STORAGE_SENSORS.into_iter().zip(frame) {
+                        if let Some(reading) = reading {
+                            log.0.push(Metric {
+                                detail: None,
+                                at: batch.at,
+                                key,
+                                unit,
+                                source: source.clone(),
+                                reading,
+                            });
+                        }
+                    }
+                }
                 self.history
                     .entry(observation.id)
                     .or_insert_with(|| History::new(MAX_HISTORY_WINDOW, FASTEST_GUI_INTERVAL))
@@ -1202,7 +1551,12 @@ impl NetworkMonitor {
         Group::new(at, interval, FASTEST_GUI_INTERVAL)
     }
 
-    fn collect(&mut self, at: Instant, settings: NetworkSettings) -> bool {
+    fn collect(
+        &mut self,
+        at: Instant,
+        settings: NetworkSettings,
+        log: Option<&mut LogBuffer>,
+    ) -> bool {
         let mut changed = self.settings != settings;
         if at >= self.next_inventory {
             self.next_inventory = at + NETWORK_INVENTORY_INTERVAL;
@@ -1274,6 +1628,17 @@ impl NetworkMonitor {
             *link_speeds = [counters.receive_bps, counters.transmit_bps];
             rates.sample(Instant::now(), counters).into()
         });
+        if let (Some(log), Some((elapsed, frame))) = (log, captured) {
+            let source =
+                active.map_or_else(|| NETWORK.to_owned(), |id| format!("Interface {id:032x}"));
+            log.group(
+                at + elapsed,
+                source,
+                &NETWORK_SENSORS,
+                frame.values,
+                u32::MAX,
+            );
+        }
         let status = if captured.is_some() || changed {
             sample_status
         } else {
@@ -1350,20 +1715,24 @@ impl GameLatencyMonitor {
         }
     }
 
-    fn configure(&mut self, enabled: bool, pid: Option<u32>) -> bool {
+    fn configure(&mut self, enabled: bool, pid: Option<u32>, log: Option<&mut LogBuffer>) -> bool {
         let changed = self.enabled != enabled;
         if changed && enabled && self.sampler.is_none() {
             *self = Self::new(self.history.group.cadence.interval());
         }
         self.enabled = enabled;
+        let target_changed = self.set_pid(if enabled { pid } else { None });
+        if (changed || target_changed)
+            && let Some(sampler) = &self.sampler
+        {
+            sampler.set_target(enabled, self.pid);
+        }
         if enabled {
-            let target_changed = self.set_pid(pid);
-            let published = self.poll();
+            let published = pid.is_some() && self.poll(log);
             return changed || target_changed || published;
         }
         if changed {
             // The network worker stops the trace on its own thread.
-            self.set_pid(None);
             self.requires_admin = false;
             self.history = PingHistory::new(Instant::now(), self.history.group.cadence.interval());
         }
@@ -1378,8 +1747,7 @@ impl GameLatencyMonitor {
         self.requires_admin = false;
         self.history.remote_ip = None;
         self.history.record_quality(Instant::now(), [None; 2]);
-        if let Some(sampler) = &self.sampler {
-            sampler.set_pid(pid);
+        if self.sampler.is_some() {
             self.history.gap = Some(Reading::Pending);
             self.status = if pid.is_some() {
                 "Aguardando tráfego do aplicativo…"
@@ -1391,13 +1759,55 @@ impl GameLatencyMonitor {
         true
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, log: Option<&mut LogBuffer>) -> bool {
         let Some(sampler) = &self.sampler else {
             return false;
         };
         let Some(observation) = sampler.try_recv() else {
             return false;
         };
+        if let Some(log) = log
+            && !matches!(observation.rtt, game_network::Rtt::Backoff)
+        {
+            let source = self.pid.map_or_else(
+                || Arc::from(GAME_NETWORK),
+                |pid| Arc::from(format!("PID {pid}")),
+            );
+            log.1 = Some(Route {
+                at: observation.timestamp,
+                source: Arc::clone(&source),
+                remote: observation.target.map(|t| (t.remote_ip(), t.method())),
+                timeout: matches!(observation.rtt, game_network::Rtt::Timeout),
+            });
+            let start = log.0.len();
+            log.ping(
+                observation.timestamp,
+                source,
+                observation.rtt.into(),
+                observation.quality,
+                false,
+            );
+            if let Some(error) = observation.discovery_error {
+                let reason = if observation.requires_admin {
+                    " · acesso negado"
+                } else {
+                    ""
+                };
+                log.0[start].detail =
+                    Some(FailurePhase::new(error.attempted, true).detail(&format!(
+                        "indisponível · descoberta de ping · ETW · {}{reason}",
+                        error.trace
+                    )));
+            } else if !observation.cooldown.is_zero() {
+                log.0[start].detail = Some(
+                    format!(
+                        "sem resposta ICMP · pausa de {} s",
+                        observation.cooldown.as_secs()
+                    )
+                    .into(),
+                );
+            }
+        }
         self.history
             .record_quality(observation.timestamp, observation.quality);
         self.history.record(
@@ -1414,7 +1824,7 @@ impl GameLatencyMonitor {
 impl From<game_network::Rtt> for Reading {
     fn from(rtt: game_network::Rtt) -> Self {
         match rtt {
-            game_network::Rtt::Pending => Self::Pending,
+            game_network::Rtt::Pending | game_network::Rtt::Backoff => Self::Pending,
             game_network::Rtt::Timeout | game_network::Rtt::Unavailable => Self::Unavailable,
             game_network::Rtt::Milliseconds(value) => Self::Value(value),
         }
@@ -1554,7 +1964,7 @@ impl CustomPingMonitor {
         true
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, mut log: Option<&mut LogBuffer>) -> bool {
         let Ok(sampler) = &self.sampler else {
             return false;
         };
@@ -1565,6 +1975,15 @@ impl CustomPingMonitor {
                 .iter_mut()
                 .find(|series| series.address.as_ref() == observation.address)
             {
+                if let Some(log) = &mut log {
+                    log.ping(
+                        observation.timestamp,
+                        series.address.clone(),
+                        observation.rtt.into(),
+                        observation.quality,
+                        true,
+                    );
+                }
                 series
                     .history
                     .record_quality(observation.timestamp, observation.quality);
@@ -1584,6 +2003,7 @@ impl CustomPingMonitor {
 enum GpuSource {
     Nvidia(NvmlDevice),
     Radeon(adlx::Sampler),
+    Intel(Box<crate::intel::Sampler>),
 }
 
 impl GpuSource {
@@ -1591,12 +2011,27 @@ impl GpuSource {
         match self {
             Self::Nvidia(_) => GPU,
             Self::Radeon(_) => RADEON,
+            Self::Intel(_) => INTEL,
         }
     }
 
-    fn sample(&self, mask: u32) -> Frame<{ GPU_SENSORS.len() }> {
+    fn sample(&mut self, mask: u32) -> Frame<{ GPU_SENSORS.len() }> {
         match self {
             Self::Nvidia(device) => read_gpu(device, mask).into(),
+            Self::Intel(sampler) => {
+                const COUNTERS: u32 = (1 << VRAM_USED_INDEX)
+                    | (1 << VRAM_FREE_INDEX)
+                    | (1 << GPU_SHARED_MEMORY_INDEX)
+                    | (1 << GPU_ACTIVITY_INDEX)
+                    | (0b111 << INTEL_VIDEO);
+                let sample = sampler.read(
+                    mask & 1 != 0,
+                    mask & (1 << 7) != 0,
+                    mask & (1 << 8) != 0,
+                    mask & COUNTERS != 0,
+                );
+                read_intel(sample).into()
+            }
             Self::Radeon(sampler) => match sampler.read() {
                 Ok(sample) => read_radeon(sample, sampler.total_vram_mib()).into(),
                 Err(_) => [Reading::Failed; GPU_SENSORS.len()].into(),
@@ -1676,6 +2111,7 @@ impl GpuMonitor {
         let fastest = |interval| if gui { FASTEST_GUI_INTERVAL } else { interval };
         let (source, video) = match inventory.open(device.index)? {
             gpu::Device::Nvidia(device) => (GpuSource::Nvidia(device), None),
+            gpu::Device::Intel(sampler) => (GpuSource::Intel(sampler), None),
             gpu::Device::Radeon(device) => {
                 let luid = device.adapter_luid();
                 let source = GpuSource::Radeon(device.start()?);
@@ -1707,7 +2143,7 @@ impl GpuMonitor {
             source,
             group,
             gpm,
-            gpm_source: GpmSource::Discover,
+            gpm_source: GpmSource::default(),
             video,
             limits,
         })
@@ -1742,67 +2178,81 @@ impl CpuMonitor {
         }
     }
 
-    fn collect(&mut self, start: Instant, metrics: CpuMetrics) -> bool {
-        self.group
-            .capture(start, || {
-                let now = Instant::now();
-                if self.source.is_none() && now >= self.retry_at {
-                    self.retry_at = now + CPU_SENSOR_RETRY;
-                    match CpuSensor::open() {
-                        Ok(source) => self.source = Some(source),
-                        Err(error) => {
-                            let reason = cpu_sensor_error(&error);
-                            self.status = [Some(reason.clone()), Some(reason)];
-                            self.requires_admin = [cpu_requires_admin(&error); CPU_SENSORS.len()];
-                        }
-                    }
-                }
-                let enabled = [metrics.temperature, metrics.power];
-                let readings = match self
-                    .source
-                    .as_mut()
-                    .map(|source| source.sample(metrics.temperature, metrics.power))
-                {
-                    Some(Ok(samples)) => {
-                        let [temperature, power] = &mut self.status;
-                        self.requires_admin = [
-                            samples.temperature.as_ref().is_err_and(cpu_requires_admin),
-                            samples.power.as_ref().is_err_and(cpu_requires_admin),
-                        ];
-                        [
-                            read_cpu_metric(samples.temperature, temperature),
-                            read_cpu_metric(samples.power, power),
-                        ]
-                    }
-                    Some(Err(error)) => {
-                        self.status = std::array::from_fn(|index| {
-                            enabled[index].then(|| cpu_sensor_error(&error))
-                        });
+    fn collect(
+        &mut self,
+        start: Instant,
+        metrics: CpuMetrics,
+        log: Option<&mut LogBuffer>,
+    ) -> bool {
+        let captured = self.group.capture(start, || {
+            let now = Instant::now();
+            if self.source.is_none() && now >= self.retry_at {
+                self.retry_at = now + CPU_SENSOR_RETRY;
+                match CpuSensor::open() {
+                    Ok(source) => self.source = Some(source),
+                    Err(error) => {
+                        let reason = cpu_sensor_error(&error);
+                        self.status = [Some(reason.clone()), Some(reason)];
                         self.requires_admin = [cpu_requires_admin(&error); CPU_SENSORS.len()];
-                        [cpu_reading_error(&error); 2]
                     }
-                    None => [Reading::Unavailable; 2],
-                };
-                if let Reading::Value(watts) = readings[1] {
-                    self.power_axis_max = self.power_axis_max.max((watts / 25.0).ceil() * 25.0);
                 }
-                std::array::from_fn(|index| {
-                    if enabled[index] {
-                        readings[index]
-                    } else {
-                        self.status[index] = None;
-                        Reading::Pending
-                    }
-                })
-                .into()
+            }
+            let enabled = [metrics.temperature, metrics.power];
+            let readings = match self
+                .source
+                .as_mut()
+                .map(|source| source.sample(metrics.temperature, metrics.power))
+            {
+                Some(Ok(samples)) => {
+                    let [temperature, power] = &mut self.status;
+                    self.requires_admin = [
+                        samples.temperature.as_ref().is_err_and(cpu_requires_admin),
+                        samples.power.as_ref().is_err_and(cpu_requires_admin),
+                    ];
+                    [
+                        read_cpu_metric(samples.temperature, temperature),
+                        read_cpu_metric(samples.power, power),
+                    ]
+                }
+                Some(Err(error)) => {
+                    self.status = std::array::from_fn(|index| {
+                        enabled[index].then(|| cpu_sensor_error(&error))
+                    });
+                    self.requires_admin = [cpu_requires_admin(&error); CPU_SENSORS.len()];
+                    [cpu_reading_error(&error); 2]
+                }
+                None => [Reading::Unavailable; 2],
+            };
+            if let Reading::Value(watts) = readings[1] {
+                self.power_axis_max = self.power_axis_max.max((watts / 25.0).ceil() * 25.0);
+            }
+            std::array::from_fn(|index| {
+                if enabled[index] {
+                    readings[index]
+                } else {
+                    self.status[index] = None;
+                    Reading::Pending
+                }
             })
-            .is_some()
+            .into()
+        });
+        if let (Some(log), Some((elapsed, frame))) = (log, captured) {
+            log.group(
+                start + elapsed,
+                CPU,
+                &CPU_SENSORS,
+                frame.values,
+                u32::from(metrics.bits()),
+            );
+        }
+        captured.is_some()
     }
 }
 
 impl FrameMonitor {
-    fn new(pid: u32, interval: Duration) -> Self {
-        let sampler = FrameSampler::start(pid);
+    fn new(app: &TrackedProcess, interval: Duration, old: Option<FrameSampler>) -> Self {
+        let pid = app.pid;
+        let sampler = FrameSampler::start(pid, &app.handle, old);
         Self {
             pid,
             sampler,
@@ -1813,7 +2263,7 @@ impl FrameMonitor {
         }
     }
 
-    fn collect(&mut self) -> bool {
+    fn collect(&mut self, mut log: Option<&mut LogBuffer>, diagnostics: u8) -> bool {
         let now = Instant::now();
         self.sampler.prepare(now, &self.group.cadence);
         if now < self.group.cadence.deadline() {
@@ -1821,8 +2271,13 @@ impl FrameMonitor {
         }
         let interval = self.group.cadence.interval();
         let history = &mut self.group.history;
+        // The optional counters appear in the reverse order in set_diagnostics.
+        let mask = 0b111
+            | (u32::from(diagnostics & 16 != 0) << (LOW_INDEX - FRAME_SENSOR_START))
+            | (u32::from(diagnostics & 8 != 0) << (GPU_BUSY_INDEX - FRAME_SENSOR_START));
+        let mut source = None;
         let sample = self.sampler.sample(interval, |at, values| {
-            let frame = std::array::from_fn(|index| {
+            let frame: Frame<{ FRAME_SENSORS.len() }> = std::array::from_fn(|index| {
                 let missing = if FRAME_SENSOR_START + index == GPU_BUSY_INDEX {
                     Reading::Unavailable
                 } else {
@@ -1831,15 +2286,46 @@ impl FrameMonitor {
                 values[index].map_or(missing, Reading::Value)
             })
             .into();
+            if let Some(log) = &mut log {
+                let label: &mut Arc<str> =
+                    source.get_or_insert_with(|| Arc::from(format!("PID {}", self.pid)));
+                let first = log.0.len();
+                log.group(at, label.clone(), &FRAME_SENSORS, frame.values, mask);
+                if values[0].is_none() {
+                    log.0[first].detail = Some(format!("pendente · {}", frames::WARMING).into());
+                }
+            }
             history.upsert(at, StoredFrame { frame, interval });
         });
         let now = Instant::now();
         self.group.cadence.complete(now);
+        let attempted = self.sampler.take_attempt();
         self.pending_status = match sample {
             frames::Sample::Measured => None,
             frames::Sample::Waiting(_) => Some(Reading::Pending),
             frames::Sample::Unavailable(_) => Some(Reading::Unavailable),
         };
+        if let (Some(log), Some(status)) = (log, self.pending_status) {
+            let first = log.0.len();
+            log.group(
+                now,
+                format!("PID {}", self.pid),
+                &FRAME_SENSORS,
+                [status; FRAME_SENSORS.len()],
+                mask,
+            );
+            if let Some(reason) = sample.diagnostic() {
+                let detail: Arc<str> = match &sample {
+                    frames::Sample::Unavailable(failure) => {
+                        FailurePhase::new(attempted, failure.retryable()).detail(&reason)
+                    }
+                    _ => reason.into(),
+                };
+                for metric in &mut log.0[first..] {
+                    metric.detail = Some(detail.clone());
+                }
+            }
+        }
         if self.status != Some(sample.status())
             && history.len() > 0
             && let Some(reading) = self.pending_status
@@ -1869,6 +2355,7 @@ enum Update {
     Gpm(Duration, Arc<str>, Frame<GPM_COUNT>),
     GpuVideo(Duration, Arc<str>, Frame<{ GPU_VIDEO_SENSORS.len() }>),
     System(Duration, Frame<{ SYSTEM_SENSORS.len() }>),
+    Power(Duration, Frame<{ power::COUNT }>),
     Finished {
         elapsed: Duration,
         groups: Vec<HistorySummary>,
@@ -1911,6 +2398,10 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
         Sink::Console(sender) => (Some(sender), None),
         Sink::Window(latest) => (None, Some(latest)),
     };
+    let mut dashboard = DashboardReadings::default();
+    if let Some(feed) = window {
+        dashboard.prepare_traces(feed, options.system_interval);
+    }
     let mut inventory = if window.is_some() {
         Inventory::for_panel()
     } else {
@@ -1965,15 +2456,29 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             .map(|_| CpuMonitor::new(start, options.system_interval)),
         network: window.map(|_| NetworkMonitor::new(start, options.system_interval)),
         storage: window.and_then(|_| StorageMonitor::start(options.system_interval)),
-        ..Default::default()
+        ..dashboard
     };
     let mut skipped_updates = 0;
     let mut snapshot_due = start;
     let mut last_snapshot = start;
     let mut snapshot_pending = true;
     let mut history_window = HistoryWindow::new(MAX_HISTORY_WINDOW);
+    let mut last_log = None;
+    let console_power = if console.is_some() && power::present() {
+        power::Worker::start(u32::MAX)
+    } else {
+        None
+    };
 
     while !stopped.load(Ordering::Relaxed) && end.is_none_or(|end| Instant::now() < end) {
+        let recording = window.and_then(|feed| feed.recording.lock().unwrap().clone());
+        if last_log != recording {
+            if let Some(output) = &recording {
+                dashboard.log_context(output, start.elapsed());
+            }
+            last_log.clone_from(&recording);
+        }
+        let mut log = recording.as_ref().map(|_| LogBuffer::default());
         let diagnostics = window.map_or(7, |feed| feed.diagnostics.load(Ordering::Relaxed));
         if let Some(feed) = window {
             let selected = feed.publication.lock().expect("histórico do painel").window;
@@ -1988,6 +2493,12 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             let mask = feed.gpu_history_mask.load(Ordering::Relaxed);
             let automatic_changed = (dashboard.gpu_history_mask == 0) != (mask == 0);
             if dashboard.gpu_history_mask != mask {
+                if mask & GPM_MASK == 0 && dashboard.gpu_history_mask & GPM_MASK != 0 {
+                    for gpu in &mut gpus {
+                        // After a disabled interval a delta must start with a fresh baseline.
+                        gpu.gpm_source = GpmSource::default();
+                    }
+                }
                 dashboard.gpu_history_mask = mask;
                 snapshot_pending = true;
             }
@@ -2041,35 +2552,24 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
             let target = feed.frame_target();
             let latency_enabled = feed.game_latency_enabled.load(Ordering::Relaxed);
-            dashboard.foreground_pid = if target == FrameTarget::Foreground
-                || (latency_enabled && target == FrameTarget::Off)
-            {
-                FrameTarget::Foreground.resolve(dashboard.foreground_pid, frames::foreground_pid)
-            } else {
-                None
-            };
-            let pid = target.resolve(None, || dashboard.foreground_pid);
-            let previous_pid = dashboard.frames.as_ref().map(|frames| frames.pid);
-            if target != dashboard.frame_target || pid != previous_pid {
-                // Drop the previous session before starting a capture for the new process.
-                drop(dashboard.frames.take());
-                dashboard.frames = pid.map(|pid| FrameMonitor::new(pid, interval));
-                dashboard.frame_target = target;
-                snapshot_pending = true;
-            }
+            snapshot_pending |=
+                dashboard.select_process(target, latency_enabled, frames::foreground_pid, interval);
             if let Some(frames) = &mut dashboard.frames {
                 frames
                     .sampler
                     .configure(diagnostics & 8 != 0, diagnostics & 16 != 0);
-                snapshot_pending |= frames.collect();
+                snapshot_pending |= frames.collect(log.as_mut(), diagnostics);
             }
             if latency_enabled && dashboard.game_latency.is_none() {
                 dashboard.game_latency = Some(GameLatencyMonitor::new(interval));
                 snapshot_pending = true;
             }
             if let Some(latency) = &mut dashboard.game_latency {
-                snapshot_pending |=
-                    latency.configure(latency_enabled, pid.or(dashboard.foreground_pid));
+                snapshot_pending |= latency.configure(
+                    latency_enabled,
+                    dashboard.tracked.as_ref().map(|app| app.pid),
+                    log.as_mut(),
+                );
             }
             let ping_targets = feed.custom_ping_targets();
             if dashboard.custom_ping.is_none() && !ping_targets.is_empty() {
@@ -2077,44 +2577,70 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
             if let Some(custom_ping) = &mut dashboard.custom_ping {
                 snapshot_pending |= custom_ping.configure(ping_targets, Instant::now(), interval);
-                snapshot_pending |= custom_ping.poll();
+                snapshot_pending |= custom_ping.poll(log.as_mut());
             }
             if let Some(network) = &mut dashboard.network {
                 let settings = feed
                     .network_settings
                     .lock()
                     .map_or_else(|_| NetworkSettings::default(), |settings| *settings);
-                snapshot_pending |= network.collect(Instant::now(), settings);
+                snapshot_pending |= network.collect(Instant::now(), settings, log.as_mut());
             }
             let app_mask = feed.apps.load(Ordering::Relaxed);
+            snapshot_pending |=
+                dashboard.collect_power(feed.power.load(Ordering::Relaxed), log.as_mut());
             let idle = if app_mask == 0 || feed.requested.load(Ordering::Relaxed) {
                 Duration::ZERO
             } else {
                 last_snapshot.elapsed()
             };
-            snapshot_pending |= dashboard.apps.poll_on_demand(app_mask, interval, idle);
+            snapshot_pending |=
+                if let Some(output) = recording.as_ref().filter(|p| p.includes_apps()) {
+                    dashboard.apps.record(interval, output)
+                } else {
+                    dashboard.apps.poll_on_demand(app_mask, interval, idle)
+                };
             if let Some(storage) = &mut dashboard.storage {
                 let selection = feed
                     .storage_selection
                     .lock()
                     .map_or_else(|_| Arc::default(), |selection| Arc::clone(&selection));
-                snapshot_pending |= storage.poll(selection, interval);
+                snapshot_pending |= storage.poll(selection, interval, log.as_mut());
             }
         }
         if let Some((elapsed, frame)) = system.capture(start, || {
             read_system(&mut system_source, &mut whea, diagnostics).into()
         }) {
+            if let Some(log) = &mut log {
+                log.group(
+                    start + elapsed,
+                    SYSTEM,
+                    &SYSTEM_SENSORS,
+                    frame.values,
+                    15 | (u32::from(diagnostics & 7) << 4),
+                );
+            }
             if let Some(sender) = console {
                 publish(sender, Update::System(elapsed, frame), &mut skipped_updates);
             } else {
                 snapshot_pending = true;
             }
         }
+        let gpm_enabled = dashboard.gpu_history_mask & GPM_MASK != 0;
         for gpu in &mut gpus {
             if let Some((elapsed, frame)) = gpu.group.capture(start, || {
                 gpu.source
                     .sample(window.map_or(u32::MAX, |_| dashboard.gpu_history_mask))
             }) {
+                if let Some(log) = &mut log {
+                    log.group(
+                        start + elapsed,
+                        gpu.label.clone(),
+                        &GPU_SENSORS,
+                        frame.values,
+                        gpu_log_mask(gpu.source.label(), dashboard.gpu_history_mask),
+                    );
+                }
                 if let Some(sender) = console {
                     publish(
                         sender,
@@ -2125,11 +2651,33 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                     snapshot_pending = true;
                 }
             }
-            if let GpuSource::Nvidia(device) = &gpu.source
+            if gpm_enabled
+                && let GpuSource::Nvidia(device) = &gpu.source
                 && let Some(gpm) = &mut gpu.gpm
                 && let Some((elapsed, frame)) =
                     gpm.capture(start, || gpu.gpm_source.read(device, options.gpm_interval))
             {
+                // Keep the minimum interval required between driver samples.
+                gpm.cadence.complete(start + elapsed);
+                if let Some(log) = &mut log {
+                    let mask = dashboard.gpu_history_mask >> GPU_SENSORS.len();
+                    let first = log.0.len();
+                    log.group(
+                        start + elapsed,
+                        gpu.label.clone(),
+                        &gpm_sensors(),
+                        frame.values,
+                        mask,
+                    );
+                    for (metric, i) in log.0[first..]
+                        .iter_mut()
+                        .zip((0..GPM_COUNT).filter(|i| mask & (1 << i) != 0))
+                    {
+                        if !matches!(metric.reading, Reading::Value(_)) {
+                            metric.detail = gpu.gpm_source.log_detail(i, metric.reading);
+                        }
+                    }
+                }
                 if let Some(sender) = console {
                     publish(
                         sender,
@@ -2149,6 +2697,15 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
                     ),
                 )
             {
+                if let Some(log) = &mut log {
+                    log.group(
+                        start + elapsed,
+                        gpu.label.clone(),
+                        &GPU_VIDEO_SENSORS,
+                        frame.values,
+                        dashboard.gpu_history_mask >> GPU_VIDEO_START,
+                    );
+                }
                 if let Some(sender) = console {
                     publish(
                         sender,
@@ -2161,22 +2718,42 @@ fn collect(mut options: WatchOptions, sink: Sink, stopped: &AtomicBool) -> Resul
             }
         }
 
+        if let (Some(sender), Some(reader)) = (console, console_power.as_ref())
+            && let Ok((at, sample)) = reader.poll()
+        {
+            let frame = sample
+                .map(|value| value.map_or(Reading::Unavailable, Reading::Value))
+                .into();
+            publish(
+                sender,
+                Update::Power(at.saturating_duration_since(start), frame),
+                &mut skipped_updates,
+            );
+        }
         let cpu_metrics = window.map_or_else(CpuMetrics::default, |feed| {
             CpuMetrics::from_bits(feed.cpu_metrics.load(Ordering::Relaxed))
         });
         if let Some(cpu) = &mut dashboard.cpu {
             if cpu_metrics.any() {
-                snapshot_pending |= cpu.collect(start, cpu_metrics);
+                snapshot_pending |= cpu.collect(start, cpu_metrics, log.as_mut());
             } else {
                 cpu.source = None;
                 cpu.status = [None, None];
                 cpu.requires_admin = [false; CPU_SENSORS.len()];
             }
         }
+        if let (Some(output), Some(log)) = (&recording, log)
+            && !log.0.is_empty()
+        {
+            output.send(match log.1 {
+                Some(route) => Batch::Routed(log.0, route),
+                None => Batch::Sensors(log.0),
+            });
+        }
         let mut next = system.cadence.deadline();
         for gpu in &gpus {
             next = next.min(gpu.group.cadence.deadline());
-            if let Some(gpm) = &gpu.gpm {
+            if gpm_enabled && let Some(gpm) = &gpu.gpm {
                 next = next.min(gpm.cadence.deadline());
             }
             if let Some(video) = &gpu.video {
@@ -2482,6 +3059,18 @@ fn build_snapshot(
             interval: metric.interval,
         });
     }
+    append_metrics(
+        &mut metrics,
+        at,
+        dashboard.power.as_ref().map(|p| p.group.series(u32::MAX)),
+        &power_sensors(),
+        POWER_SOURCE,
+        power::PERIOD,
+        axis_limits,
+    );
+    for metric in &mut metrics[POWER_START..] {
+        expand_axis_to_peak(metric);
+    }
     let mut gpu_snapshots: Vec<_> = gpus
         .iter()
         .map(|gpu| gpu_snapshot(at, gpu, interval, base_limits, dashboard.gpu_history_mask))
@@ -2496,9 +3085,13 @@ fn build_snapshot(
         for metric in &mut definitions[GPU_VIDEO_START..] {
             metric.points.clear();
         }
-        if matches!(info.index, GpuIndex::Radeon(_)) {
+        if !matches!(info.index, GpuIndex::Nvidia(_)) {
             for metric in &mut definitions[..GPU_SENSORS.len()] {
-                metric.source = RADEON;
+                metric.source = if matches!(info.index, GpuIndex::Intel(_)) {
+                    INTEL
+                } else {
+                    RADEON
+                };
             }
         }
         gpu_snapshots.push(GpuSnapshot {
@@ -2521,8 +3114,12 @@ fn build_snapshot(
         gpus: gpu_snapshots,
         frame_target: dashboard.frame_target,
         frame_status: frames.and_then(|frames| frames.status).or_else(|| {
-            (frames.is_none() && dashboard.frame_target == FrameTarget::Foreground)
-                .then_some("Aguardando um aplicativo em foco")
+            if dashboard.fixed_ended {
+                Some(frames::PROCESS_ENDED)
+            } else {
+                (frames.is_none() && dashboard.frame_target == FrameTarget::Foreground)
+                    .then_some("Aguardando um aplicativo em foco")
+            }
         }),
         cpu_temperature_status,
         cpu_power_status,
@@ -2545,9 +3142,10 @@ fn build_snapshot(
 }
 
 fn expand_axis_to_peak(metric: &mut MetricSnapshot) {
+    let signed = metric.signed_battery_flow();
     let peak = metric.points.iter().fold(metric.axis_max, |peak, point| {
         if let Reading::Value(value) = point.reading {
-            peak.max(value)
+            peak.max(if signed { value.abs() } else { value })
         } else {
             peak
         }
@@ -2568,13 +3166,19 @@ fn gpu_snapshot(
     let video = gpu.video.as_ref();
     let video_source = video.and_then(|video| video.source.as_ref());
     let gpu_video_support = gpu.video_support();
-    let gpu_video_status = video.and_then(|_| match video_source {
-        None => Some("Contadores de vídeo Radeon indisponíveis"),
-        Some(_) if !gpu_video_support.contains(&true) => {
-            Some("Aguardando o Windows reportar os motores de vídeo Radeon")
-        }
-        Some(_) => None,
-    });
+    let gpu_video_status = if let GpuSource::Intel(sampler) = &gpu.source {
+        sampler
+            .counter_error()
+            .map(|_| "Contadores de uso e memória indisponíveis no Windows")
+    } else {
+        video.and_then(|_| match video_source {
+            None => Some("Contadores de vídeo Radeon indisponíveis"),
+            Some(_) if !gpu_video_support.contains(&true) => {
+                Some("Aguardando o Windows reportar os motores de vídeo Radeon")
+            }
+            Some(_) => None,
+        })
+    };
     GpuSnapshot {
         index: gpu.index,
         preview: false,
@@ -2801,60 +3405,104 @@ fn gpu_limit(masks: Option<(u64, u64)>, reasons: u64) -> Reading {
     }
 }
 
+fn gpu_temperature(mask: u32, read: impl FnOnce() -> Result<i32, NvmlError>) -> Reading {
+    selected_nvml(mask, GPU_TEMPERATURE_INDEX, || read().map(f64::from))
+}
+
+fn selected_nvml(
+    mask: u32,
+    index: usize,
+    read: impl FnOnce() -> Result<f64, NvmlError>,
+) -> Reading {
+    if mask & (1 << index) != 0 {
+        nvml_value(read())
+    } else {
+        Reading::Pending
+    }
+}
+
 fn read_gpu(device: &NvmlDevice, mask: u32) -> [Reading; GPU_SENSORS.len()] {
     let limits = if mask & (3 << GPU_LIMIT_START) != 0 {
         device.clock_limits().ok()
     } else {
         None
     };
-    let pcie = |index| {
-        if mask & (1u32 << index) != 0 {
-            nvml_value(device.pcie_mib(index == PCIE_RX))
-        } else {
-            Reading::Pending
-        }
-    };
-    let [used, total, free] = nvml_values(device.memory(), |memory| {
-        [
-            memory.used as f64 / BYTES_PER_MIB,
-            memory.total as f64 / BYTES_PER_MIB,
-            memory.free as f64 / BYTES_PER_MIB,
-        ]
-    });
-    let [gpu, memory] = nvml_values(device.utilization(), |usage| {
-        [f64::from(usage.gpu), f64::from(usage.memory)]
-    });
+    let [used, total, free] = nvml_values(
+        mask,
+        VRAM_USED_INDEX,
+        || device.memory(),
+        |memory| {
+            [
+                memory.used as f64 / BYTES_PER_MIB,
+                memory.total as f64 / BYTES_PER_MIB,
+                memory.free as f64 / BYTES_PER_MIB,
+            ]
+        },
+    );
+    let [gpu, memory] = nvml_values(
+        mask,
+        GPU_ACTIVITY_INDEX,
+        || device.utilization(),
+        |usage| [f64::from(usage.gpu), f64::from(usage.memory)],
+    );
     [
-        nvml_value(device.temperature().map(f64::from)),
-        nvml_value(
+        gpu_temperature(mask, || device.temperature()),
+        selected_nvml(mask, GPU_POWER_INDEX, || {
             device
                 .power_milliwatts()
-                .map(|value| f64::from(value) / 1_000.0),
-        ),
+                .map(|value| f64::from(value) / 1_000.0)
+        }),
         used,
         total,
         free,
         gpu,
         memory,
-        nvml_value(device.graphics_clock_mhz().map(f64::from)),
-        nvml_value(device.memory_clock_mhz().map(f64::from)),
-        nvml_value(
+        selected_nvml(mask, 7, || device.graphics_clock_mhz().map(f64::from)),
+        selected_nvml(mask, 8, || device.memory_clock_mhz().map(f64::from)),
+        selected_nvml(mask, NVIDIA_MEDIA_FIRST, || {
             device
                 .encoder_utilization()
-                .map(|usage| f64::from(usage.percent)),
-        ),
-        nvml_value(
+                .map(|usage| f64::from(usage.percent))
+        }),
+        selected_nvml(mask, NVIDIA_DECODE_INDEX, || {
             device
                 .decoder_utilization()
-                .map(|usage| f64::from(usage.percent)),
-        ),
+                .map(|usage| f64::from(usage.percent))
+        }),
         Reading::Unavailable,
         // SW power cap / HW power brake, then SW / HW thermal slowdown.
         gpu_limit(limits, 0x04 | 0x80),
         gpu_limit(limits, 0x20 | 0x40),
-        pcie(PCIE_RX),
-        pcie(PCIE_TX),
+        selected_nvml(mask, PCIE_RX, || device.pcie_mib(true)),
+        selected_nvml(mask, PCIE_TX, || device.pcie_mib(false)),
+        Reading::Unavailable,
+        Reading::Unavailable,
+        Reading::Unavailable,
     ]
+}
+
+fn read_intel(s: crate::intel::Sample) -> [Reading; GPU_SENSORS.len()] {
+    let mut frame = [Reading::Unavailable; GPU_SENSORS.len()];
+    let free = s
+        .total
+        .zip(s.dedicated)
+        .and_then(|(total, used)| (used <= total).then_some(total - used));
+    for (slot, value) in [
+        (GPU_TEMPERATURE_INDEX, s.temperature),
+        (VRAM_USED_INDEX, s.dedicated),
+        (VRAM_USED_INDEX + 1, s.total),
+        (VRAM_FREE_INDEX, free),
+        (GPU_ACTIVITY_INDEX, s.activity),
+        (7, s.graphics_mhz),
+        (8, s.memory_mhz),
+        (GPU_SHARED_MEMORY_INDEX, s.shared),
+        (INTEL_VIDEO, s.video[0]),
+        (INTEL_VIDEO + 1, s.video[1]),
+        (INTEL_VIDEO + 2, s.video[2]),
+    ] {
+        frame[slot] = value.map_or(Reading::Unavailable, Reading::Value);
+    }
+    frame
 }
 
 fn read_radeon(sample: adlx::Sample, total: Option<f64>) -> [Reading; GPU_SENSORS.len()] {
@@ -2883,14 +3531,22 @@ fn read_radeon(sample: adlx::Sample, total: Option<f64>) -> [Reading; GPU_SENSOR
         Reading::Unavailable,
         Reading::Unavailable,
         Reading::Unavailable,
+        Reading::Unavailable,
+        Reading::Unavailable,
+        Reading::Unavailable,
     ]
 }
 
 fn nvml_values<T, const N: usize>(
-    result: Result<T, NvmlError>,
+    mask: u32,
+    first: usize,
+    read: impl FnOnce() -> Result<T, NvmlError>,
     convert: impl FnOnce(T) -> [f64; N],
 ) -> [Reading; N] {
-    match result {
+    if (mask >> first) & ((1 << N) - 1) == 0 {
+        return [Reading::Pending; N];
+    }
+    match read() {
         Ok(value) => convert(value).map(Reading::Value),
         Err(error) => [Reading::from_nvml_error(&error); N],
     }
@@ -2903,43 +3559,175 @@ fn nvml_value(result: Result<f64, NvmlError>) -> Reading {
     }
 }
 
-enum GpmSource {
-    Discover,
-    Active(GpmSampler),
-    Unavailable,
+// Independent from the regular NVML counters. Only recreate the sampler after
+// consecutive failures, and never sleep on the shared collection thread.
+#[derive(Default)]
+struct GpmSource {
+    sampler: Option<GpmSampler>,
+    attempted: bool,
+    details: [Option<Arc<str>>; GPM_COUNT],
+    failures: u8,
+    retries: u8,
+    retry_at: Option<Instant>,
+    unsupported: bool,
 }
 
 impl GpmSource {
-    fn read(&mut self, device: &NvmlDevice, interval: Duration) -> Frame<GPM_COUNT> {
-        if matches!(self, Self::Discover) {
-            match device.gpm_supported() {
-                Ok(true) => match device.gpm_sampler() {
-                    Ok(sampler) => *self = Self::Active(sampler),
-                    Err(error) => return self.discovery_error(&error),
-                },
-                Ok(false) => *self = Self::Unavailable,
-                Err(error) => return self.discovery_error(&error),
-            }
+    fn log_detail(&self, index: usize, reading: Reading) -> Option<Arc<str>> {
+        if matches!(reading, Reading::Pending | Reading::Value(_)) {
+            return None;
         }
-        let Self::Active(sampler) = self else {
-            return [Reading::Unavailable; GPM_COUNT].into();
-        };
-        match sampler.try_read(interval) {
-            Ok(Some(reading)) => Frame {
-                values: reading.metrics.map(|(_, value)| nvml_value(value)),
-                window: Some(reading.elapsed),
-            },
-            Ok(None) => [Reading::Pending; GPM_COUNT].into(),
-            Err(error) => [Reading::from_nvml_error(&error); GPM_COUNT].into(),
+        let reason = self.details[index].as_deref()?;
+        Some(FailurePhase::new(self.attempted, !self.unsupported).detail(reason))
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 3 || self.sampler.is_none() {
+            self.sampler = None;
+            let seconds = (5u64 << self.retries.min(4)).min(60);
+            self.retry_at = Some(now + Duration::from_secs(seconds));
+            self.retries = self.retries.saturating_add(1);
+            self.failures = 0;
         }
     }
 
-    fn discovery_error(&mut self, error: &NvmlError) -> Frame<GPM_COUNT> {
+    fn error(&mut self, error: &NvmlError, now: Instant) -> Frame<GPM_COUNT> {
+        let status = Reading::from_nvml_error(error);
+        self.details
+            .fill(Some(format!("erro GPM · {error}").into()));
         if error.is_unsupported() {
-            *self = Self::Unavailable;
+            self.unsupported = true;
+            self.sampler = None;
+        } else {
+            self.failed(now);
         }
-        [Reading::from_nvml_error(error); GPM_COUNT].into()
+        [status; GPM_COUNT].into()
     }
+
+    fn read(&mut self, device: &NvmlDevice, interval: Duration) -> Frame<GPM_COUNT> {
+        let now = Instant::now();
+        self.attempted = false;
+        if self.unsupported {
+            return [Reading::Unavailable; GPM_COUNT].into();
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
+            return [Reading::Failed; GPM_COUNT].into();
+        }
+        self.attempted = true;
+        self.retry_at = None;
+        if self.sampler.is_none() {
+            match device.gpm_supported() {
+                Ok(true) => match device.gpm_sampler() {
+                    Ok(sampler) => self.sampler = Some(sampler),
+                    Err(error) => return self.error(&error, now),
+                },
+                Ok(false) => {
+                    self.unsupported = true;
+                    self.details
+                        .fill(Some(Arc::from("indisponível · GPM sem suporte")));
+                    return [Reading::Unavailable; GPM_COUNT].into();
+                }
+                Err(error) => return self.error(&error, now),
+            }
+        }
+        let Some(sampler) = self.sampler.as_mut() else {
+            unreachable!()
+        };
+        match sampler.try_read(interval) {
+            Ok(Some(reading)) => {
+                let mut values = [Reading::Unavailable; GPM_COUNT];
+                for (i, (_, result)) in reading.metrics.into_iter().enumerate() {
+                    self.details[i] = result
+                        .as_ref()
+                        .err()
+                        .map(|e| Arc::from(format!("erro GPM · {e}")));
+                    values[i] = nvml_value(result);
+                }
+                if values.iter().any(|v| matches!(v, Reading::Value(_))) {
+                    self.retries = 0;
+                    self.failures = 0;
+                } else if values.iter().any(|v| matches!(v, Reading::Failed)) {
+                    self.failed(now);
+                }
+                Frame {
+                    values,
+                    window: Some(reading.elapsed),
+                }
+            }
+            Ok(None) => [Reading::Pending; GPM_COUNT].into(),
+            Err(error) => self.error(&error, now),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA with GPM counters enabled"]
+fn local_gpm_recovery_after_repeated_failures() {
+    let nvml = std::rc::Rc::new(crate::nvml::Nvml::load(None).unwrap());
+    let device = nvml.device(0).unwrap();
+    let mut source = GpmSource::default();
+    let interval = Duration::from_millis(200);
+    let _ = source.read(&device, interval);
+    assert!(source.sampler.is_some(), "{:?}", source.details);
+    for i in 0..3 {
+        let _ = source.error(&NvmlError::InvalidData("falha simulada"), Instant::now());
+        assert_eq!(source.sampler.is_none(), i == 2);
+    }
+    assert!(
+        source
+            .log_detail(0, Reading::Failed)
+            .unwrap()
+            .ends_with("tentativa falhou")
+    );
+    let _ = source.read(&device, interval);
+    assert!(source.sampler.is_none());
+    assert!(
+        source
+            .log_detail(0, Reading::Failed)
+            .unwrap()
+            .ends_with("aguardando nova tentativa")
+    );
+    source.retry_at = Some(Instant::now());
+    let baseline = source.read(&device, interval);
+    assert!(source.log_detail(0, baseline.values[0]).is_none());
+    assert!(source.sampler.is_some(), "{:?}", source.details);
+    std::thread::sleep(interval + Duration::from_millis(50));
+    let frame = source.read(&device, interval);
+    println!(
+        "GPM: {:?} {:?}",
+        frame.values.map(|v| if let Reading::Value(x) = v {
+            Some(x)
+        } else {
+            None
+        }),
+        source.details
+    );
+    assert!(frame.values.iter().any(|v| matches!(v, Reading::Value(_))));
+    assert_eq!(source.retries, 0);
+}
+
+#[test]
+fn gpm_backoff_preserves_the_actual_error_and_stops_on_unsupported() {
+    let now = Instant::now();
+    let mut source = GpmSource::default();
+    let err = NvmlError::Nvml {
+        function: c"nvmlGpmSampleGet",
+        status: 17,
+    };
+    for expected in [5, 10, 20, 40, 60, 60] {
+        let frame = source.error(&err, now);
+        assert!(matches!(frame.values[0], Reading::Failed));
+        assert_eq!(source.retry_at, Some(now + Duration::from_secs(expected)));
+        assert!(
+            source.details[0]
+                .as_deref()
+                .unwrap()
+                .contains("nvmlGpmSampleGet retornou 17")
+        );
+    }
+    let _ = source.error(&NvmlError::MissingSymbol(c"nvmlGpmSampleGet"), now);
+    assert!(source.unsupported);
 }
 
 fn read_system(
@@ -3046,6 +3834,14 @@ fn report_updates(receiver: &Receiver<Update>) -> io::Result<()> {
             Update::System(elapsed, frame) => {
                 report_frame(&mut out, SYSTEM, None, elapsed, &SYSTEM_SENSORS, frame)?
             }
+            Update::Power(elapsed, frame) => report_frame(
+                &mut out,
+                POWER_SOURCE,
+                None,
+                elapsed,
+                &power_sensors(),
+                frame,
+            )?,
             Update::Finished {
                 elapsed,
                 groups,
@@ -3076,9 +3872,23 @@ fn report_updates(receiver: &Receiver<Update>) -> io::Result<()> {
     out.flush()
 }
 
+// The panel can select different sensors for different manufacturers.
+// Do not manufacture unavailable samples for a different vendor's sensor.
+fn gpu_log_mask(source: &str, selected: u32) -> u32 {
+    (0..GPU_SENSORS.len())
+        .filter(|&i| source_has_metric(source, i))
+        .fold(0, |mask, i| mask | (selected & (1 << i)))
+}
+
 fn source_has_metric(source: &str, index: usize) -> bool {
     match source {
-        GPU => index != GPU_SHARED_MEMORY_INDEX,
+        GPU => {
+            index != GPU_SHARED_MEMORY_INDEX && !(INTEL_VIDEO..GPU_SENSORS.len()).contains(&index)
+        }
+        INTEL => {
+            matches!(index, 0 | 2..=5 | 7 | 8 | GPU_SHARED_MEMORY_INDEX)
+                || (INTEL_VIDEO..GPU_SENSORS.len()).contains(&index)
+        }
         RADEON => {
             index < NVIDIA_MEDIA_FIRST
                 || index == GPU_SHARED_MEMORY_INDEX
@@ -3167,8 +3977,260 @@ fn request_stop() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Push raw simulated measurements through the same channel, history and
+    // sensor masks as the live panel, with a deterministic clock.
+    pub(crate) fn simulated_notebook_log() -> Vec<u8> {
+        let start = Instant::now();
+        let (reader, tx) = power::tests::simulated_worker();
+        let system = Group::new(start, power::PERIOD, power::PERIOD);
+        let mut dashboard = DashboardReadings {
+            power: Some(PowerMonitor {
+                reader,
+                group: Group::new(start, power::PERIOD, power::PERIOD),
+            }),
+            ..Default::default()
+        };
+        let mut batches = Vec::new();
+        let mut gpus = [false, true].map(|_| Group::new(start, power::PERIOD, power::PERIOD));
+        let mask = gpu_log_mask(INTEL, u32::MAX);
+        for sec in 0..=60 {
+            let at = start + power::PERIOD * sec;
+            let mut log = LogBuffer::default();
+            tx.send((at, power::tests::laptop(sec))).unwrap();
+            assert!(dashboard.collect_power((1 << power::COUNT) - 1, Some(&mut log)));
+            for (i, group) in gpus.iter_mut().enumerate() {
+                let name = ["Intel integrada simulada", "Intel dedicada simulada"][i];
+                let frame = read_intel(crate::intel::tests::hybrid(i == 1, sec));
+                group.history.push(
+                    at,
+                    StoredFrame {
+                        frame: frame.into(),
+                        interval: power::PERIOD,
+                    },
+                );
+                log.group(at, name, &GPU_SENSORS, frame, mask);
+            }
+            batches.push(log.0);
+        }
+        let end = start + Duration::from_secs(60);
+        let snapshot = build_snapshot(end, "", &system, &[], &dashboard, &FALLBACK_AXES);
+        let battery = &snapshot.metrics[BATTERY_INDICES];
+        assert!(battery[2].signed_battery_flow() && battery[3].signed_battery_flow());
+        assert!(!battery[4].signed_battery_flow());
+        let points = &battery[3].points;
+        assert_eq!(points.len(), 61);
+        assert!(matches!(points[0].reading, Reading::Value(-36.)));
+        assert!(matches!(points[21].reading, Reading::Value(18.)));
+        assert!(matches!(points[41].reading, Reading::Value(0.)));
+        assert!(matches!(points[51].reading, Reading::Unavailable));
+        assert!(matches!(points[52].reading, Reading::Value(-36.)));
+        let mut metrics = Vec::new();
+        append_metrics(
+            &mut metrics,
+            end,
+            Some(gpus[1].series(mask)),
+            &GPU_SENSORS,
+            INTEL,
+            power::PERIOD,
+            &FALLBACK_AXES,
+        );
+        assert_eq!(metrics[GPU_TEMPERATURE_INDEX].axis_max, 100.);
+        assert!(matches!(
+            metrics[GPU_TEMPERATURE_INDEX].points[22].reading,
+            Reading::Value(127.4)
+        ));
+        assert!(metrics[GPU_POWER_INDEX].points.is_empty());
+        assert!(matches!(
+            metrics[GPU_ACTIVITY_INDEX].points[33].reading,
+            Reading::Unavailable
+        ));
+        assert!(dashboard.collect_power(0, None));
+        assert!(tx.send((end, [None; power::COUNT])).is_err());
+        crate::recording::tests::simulated_log(start, batches)
+    }
+
+    #[test]
+    fn repeatedly_disconnect_and_disable_power_without_reusing_readings_or_retrying_each_tick() {
+        let mut dashboard = DashboardReadings::default();
+        let mask = (1 << 3) | (1 << (power::CHARGER + 1));
+        for i in 0..64 {
+            let (reader, tx) = power::tests::simulated_worker();
+            let start = Instant::now();
+            dashboard.power = Some(PowerMonitor {
+                reader,
+                group: Group::new(start, power::PERIOD, power::PERIOD),
+            });
+            let mut log = LogBuffer::default();
+            tx.send((start, power::tests::laptop(0))).unwrap();
+            assert!(dashboard.collect_power(mask, Some(&mut log)));
+            assert!(matches!(log.0[0].reading, Reading::Value(-36.)));
+            if i % 2 == 0 {
+                drop(tx);
+                assert!(dashboard.collect_power(mask, Some(&mut log)));
+                assert!(matches!(log.0[2].reading, Reading::Unavailable));
+                assert!(dashboard.power_retry.is_some());
+                assert!(!dashboard.collect_power(mask, Some(&mut log)));
+                assert_eq!(log.0.len(), 4);
+                assert!(dashboard.collect_power(0, None));
+            } else {
+                assert!(dashboard.collect_power(0, None));
+                assert!(tx.send((start, power::tests::laptop(1))).is_err());
+            }
+            assert!(dashboard.power.is_none() && dashboard.power_retry.is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "live Windows battery device enumeration"]
+    fn live_power_only_collects_selected_values_and_stops_when_disabled() {
+        let mut dashboard = DashboardReadings::default();
+        assert!(!dashboard.collect_power(0, None));
+        assert!(dashboard.power.is_none());
+        let mut log = LogBuffer::default();
+        let selected = 1 << 3;
+        let end = Instant::now() + Duration::from_secs(4);
+        while !dashboard.collect_power(selected, Some(&mut log)) {
+            assert!(Instant::now() < end);
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
+        let worker = &dashboard.power.as_ref().unwrap().reader;
+        assert!(worker.matches(1));
+        assert!(!worker.matches(1 << (power::CHARGER + 1)));
+        assert_eq!(log.0.len(), 1);
+        assert_eq!(log.0[0].key, "battery-power");
+        assert!(dashboard.collect_power(0, None));
+        assert!(dashboard.power.is_none());
+    }
+
+    #[test]
+    fn intel_memory_and_mixed_gpu_logs_keep_their_sources() {
+        let sample = read_intel(crate::intel::Sample {
+            total: Some(512.),
+            dedicated: Some(120.),
+            shared: Some(1400.),
+            video: [None, Some(21.), None],
+            ..Default::default()
+        });
+        assert!(matches!(sample[VRAM_FREE_INDEX], Reading::Value(392.)));
+        assert!(matches!(
+            sample[GPU_SHARED_MEMORY_INDEX],
+            Reading::Value(1400.)
+        ));
+        assert!(matches!(sample[GPU_POWER_INDEX], Reading::Unavailable));
+        assert!(matches!(sample[INTEL_VIDEO + 1], Reading::Value(21.)));
+        let common = 1 << GPU_ACTIVITY_INDEX;
+        let shared = 1 << GPU_SHARED_MEMORY_INDEX;
+        let encode = 1 << NVIDIA_MEDIA_FIRST;
+        let video = 1 << INTEL_VIDEO;
+        let selected = common | shared | encode | video;
+        assert_eq!(gpu_log_mask(INTEL, selected), common | shared | video);
+        assert_eq!(gpu_log_mask(GPU, selected), common | encode);
+        assert_eq!(gpu_log_mask(RADEON, selected), common | shared);
+        assert_eq!(gpu_log_mask(INTEL, 0), 0);
+    }
+
+    #[test]
+    fn disabled_gpu_queries_are_skipped_and_related_values_share_one_call() {
+        assert!(matches!(
+            selected_nvml(GPM_MASK, 7, || panic!("disabled clock")),
+            Reading::Pending
+        ));
+        let mut calls = 0;
+        for mask in [
+            0,
+            1 << GPU_TEMPERATURE_INDEX,
+            GPM_MASK,
+            1 << VRAM_FREE_INDEX,
+            u32::MAX,
+        ] {
+            let v = nvml_values(
+                mask,
+                VRAM_USED_INDEX,
+                || {
+                    calls += 1;
+                    Ok(10.)
+                },
+                |n| [n, 2. * n, n],
+            );
+            assert_eq!(
+                matches!(v[2], Reading::Value(10.)),
+                mask & (1 << VRAM_FREE_INDEX) != 0
+            );
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn nvidia_temperature_reads_once_when_selected_and_preserves_the_result() {
+        let mask = 1 << GPU_TEMPERATURE_INDEX;
+        assert!(matches!(
+            gpu_temperature(!mask, || panic!("sensor disabled")),
+            Reading::Pending
+        ));
+        for raw in [-3, 0, 63, 100, 477] {
+            let mut calls = 0;
+            let result = gpu_temperature(mask, || {
+                calls += 1;
+                Ok(raw)
+            });
+            assert_eq!(calls, 1);
+            assert!(matches!(result, Reading::Value(v) if v == f64::from(raw)));
+        }
+        let function = c"nvmlDeviceGetTemperatureV";
+        assert!(matches!(
+            gpu_temperature(mask, || Err(NvmlError::MissingSymbol(function))),
+            Reading::Unavailable
+        ));
+        assert!(matches!(
+            gpu_temperature(mask, || Err(NvmlError::Nvml {
+                function,
+                status: 15
+            })),
+            Reading::Failed
+        ));
+        for sensor in [GPU_SENSORS[GPU_TEMPERATURE_INDEX], CPU_SENSORS[0]] {
+            assert!(matches!(sensor.3, Axis::Fixed(100.)));
+        }
+    }
+
+    #[test]
+    fn recording_preserves_sources_masks_units_and_real_ping_results() {
+        let mut log = LogBuffer::default();
+        let now = Instant::now();
+        log.group(
+            now,
+            "GPU 0",
+            &GPU_SENSORS,
+            [Reading::Value(12.); GPU_SENSORS.len()],
+            2,
+        );
+        log.group(
+            now,
+            "GPU 1",
+            &GPU_SENSORS,
+            [Reading::Value(42.); GPU_SENSORS.len()],
+            2,
+        );
+        log.ping(
+            now,
+            Arc::from("example.test"),
+            Reading::Unavailable,
+            [None, Some(100.)],
+            true,
+        );
+        assert_eq!(log.0.len(), 5);
+        assert_eq!(&*log.0[0].source, "GPU 0");
+        assert_eq!(&*log.0[1].source, "GPU 1");
+        assert_eq!(log.0[0].key, "gpu-power");
+        assert_eq!(log.0[1].unit.trim(), "W");
+        assert_eq!(log.0[2].key, "custom-ping");
+        assert!(matches!(log.0[2].reading, Reading::Unavailable));
+        assert_eq!(log.0[4].key, "custom-loss");
+        assert!(matches!(log.0[4].reading, Reading::Value(100.)));
+    }
 
     #[test]
     fn network_rates_use_elapsed_time_and_treat_counter_resets_as_gaps() {
@@ -3354,6 +4416,86 @@ mod tests {
     }
 
     #[test]
+    fn denied_target_reports_one_attempt_then_a_suspended_capture() {
+        let mut monitor = FrameMonitor::new(
+            &TrackedProcess {
+                pid: 42,
+                handle: Err(io::Error::from_raw_os_error(5)),
+            },
+            Duration::from_millis(100),
+            None,
+        );
+        let mut buffer = LogBuffer::default();
+        assert!(monitor.collect(Some(&mut buffer), 0));
+        assert_eq!(buffer.0.len(), 3);
+        let error = buffer.0[0].detail.as_deref().unwrap();
+        assert!(error.contains("OpenProcess · Win32 5") && error.ends_with("tentativa falhou"));
+        monitor.group.cadence = Cadence::new(Instant::now(), Duration::from_millis(100));
+        assert!(monitor.collect(Some(&mut buffer), 0));
+        assert_eq!(buffer.0.len(), 6);
+        let repeated = buffer.0[3].detail.as_deref().unwrap();
+        assert!(repeated.ends_with("sem nova tentativa"));
+    }
+
+    #[test]
+    fn foreground_arms_without_publishing_and_off_releases_the_session() {
+        let mut d = DashboardReadings::default();
+        let interval = Duration::from_millis(200);
+        assert!(d.select_process(FrameTarget::Foreground, false, || None, interval));
+        assert!(d.standby_frames.is_some() && d.frames.is_none() && d.tracked.is_none());
+        assert!(!d.select_process(FrameTarget::Foreground, false, || None, interval));
+        let own = std::process::id();
+        assert!(d.select_process(FrameTarget::Foreground, false, || Some(own), interval));
+        assert!(d.standby_frames.is_none());
+        assert_eq!(d.frames.as_ref().unwrap().pid, own);
+        assert!(d.select_process(FrameTarget::Off, false, || unreachable!(), interval));
+        assert!(d.standby_frames.is_none() && d.frames.is_none() && d.tracked.is_none());
+    }
+
+    #[test]
+    fn process_exit_clears_fixed_foreground_and_ping_only_targets() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--exact", "no_such_test"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let modes = [
+            FrameTarget::Process(pid),
+            FrameTarget::Foreground,
+            FrameTarget::Off,
+        ];
+        let dashboards = modes.map(|mode| DashboardReadings {
+            frame_target: mode,
+            tracked: Some(TrackedProcess {
+                pid,
+                handle: Ok(frames::ProcessTarget::open(pid).unwrap()),
+            }),
+            ..Default::default()
+        });
+        assert!(child.wait().unwrap().success());
+        let interval = Duration::from_millis(200);
+        for mut dashboard in dashboards {
+            let mode = dashboard.frame_target;
+            assert!(dashboard.select_process(mode, true, || None, interval));
+            assert!(dashboard.tracked.is_none() && dashboard.frames.is_none());
+            assert_eq!(dashboard.fixed_ended, mode == FrameTarget::Process(pid));
+            assert!(!dashboard.select_process(mode, true, || None, interval));
+            assert!(dashboard.tracked.is_none());
+            assert!(dashboard.select_process(
+                FrameTarget::Off,
+                true,
+                || Some(std::process::id()),
+                interval
+            ));
+            assert_eq!(dashboard.tracked.unwrap().pid, std::process::id());
+        }
+    }
+
+    #[test]
     fn disabling_game_ping_keeps_the_worker_and_removes_its_readings() {
         let start = Instant::now();
         let mut latency = GameLatencyMonitor::new(Duration::from_secs(1));
@@ -3370,16 +4512,16 @@ mod tests {
         };
         let system = Group::new(start, Duration::from_secs(1), Duration::from_secs(1));
         let latency = dashboard.game_latency.as_mut().unwrap();
-        assert!(latency.configure(false, Some(1)));
+        assert!(latency.configure(false, Some(1), None));
         assert!(latency.sampler.is_some());
         assert!(latency.pid.is_none());
         assert!(!latency.requires_admin);
-        assert!(!latency.configure(false, Some(1)));
+        assert!(!latency.configure(false, Some(1), None));
         let snapshot = build_snapshot(start, "", &system, &[], &dashboard, &FALLBACK_AXES);
         assert!(snapshot.metrics[GAME_LATENCY_INDEX].points.is_empty());
         assert!(snapshot.game_latency_status.is_none());
         let latency = dashboard.game_latency.as_mut().unwrap();
-        assert!(latency.configure(true, None));
+        assert!(latency.configure(true, None, None));
         assert!(latency.sampler.is_some());
         assert_eq!(latency.history.group.history.len(), 0);
     }
@@ -3656,7 +4798,7 @@ mod tests {
             &DashboardReadings::default(),
             &limits,
         );
-        assert_eq!(snapshot.metrics.len(), APP_INDICES.end);
+        assert_eq!(snapshot.metrics.len(), CHARGER_INDICES.end);
         assert_eq!(snapshot.frame_target, FrameTarget::Foreground);
         assert_eq!(
             snapshot.frame_status,
@@ -3862,6 +5004,62 @@ mod tests {
             kept.len(),
             after.len()
         );
+    }
+
+    #[test]
+    #[ignore = "real Windows ETW access and retry diagnostic on this test process"]
+    fn live_trace_retry() {
+        let interval = Duration::from_millis(100);
+        let pid = std::process::id();
+        let mut frames = FrameMonitor::new(
+            &TrackedProcess {
+                pid,
+                handle: frames::ProcessTarget::open(pid),
+            },
+            interval,
+            None,
+        );
+        let mut ping = GameLatencyMonitor::new(interval);
+        let mut buffer = LogBuffer::default();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(6_300) {
+            frames.collect(Some(&mut buffer), 0);
+            ping.configure(true, Some(pid), Some(&mut buffer));
+            thread::sleep(Duration::from_millis(20));
+        }
+        for key in ["present-fps", "game-server-latency"] {
+            let details = buffer
+                .0
+                .iter()
+                .filter(|m| m.key == key)
+                .filter_map(|m| m.detail.as_deref())
+                .collect::<Vec<_>>();
+            let attempts = details
+                .iter()
+                .filter(|s| s.ends_with("tentativa falhou"))
+                .count();
+            let waits = details
+                .iter()
+                .filter(|s| s.ends_with("aguardando nova tentativa"))
+                .count();
+            eprintln!(
+                "{key} | {:?} | {attempts} tentativas com falha, {waits} esperas",
+                details.first()
+            );
+            if details.first().is_some_and(|s| s.contains(" · Win32 5 · ")) {
+                assert!(waits > 0);
+                if details.last().is_some_and(|s| s.contains(" · Win32 5 · "))
+                    && (if key == "present-fps" {
+                        frames.requires_admin
+                    } else {
+                        ping.requires_admin
+                    })
+                {
+                    let initial = usize::from(details[0].ends_with("tentativa falhou"));
+                    assert_eq!(attempts, initial + 1);
+                }
+            }
+        }
     }
 
     #[test]

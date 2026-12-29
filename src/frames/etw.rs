@@ -8,25 +8,26 @@ use std::ptr::null;
 use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
+use super::CaptureFailure;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
     WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS,
-    ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR,
-    EVENT_FILTER_TYPE_EVENT_ID, EVENT_FILTER_TYPE_PID, EVENT_HEADER_FLAG_32_BIT_HEADER,
-    EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_INDEPENDENT_SESSION_MODE, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
-    TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
+    ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID,
+    EVENT_FILTER_TYPE_PID, EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_INDEPENDENT_SESSION_MODE, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
+    EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
+    ProcessTrace, StartTraceW, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -74,6 +75,7 @@ pub(super) struct PresentEvent {
 }
 
 pub(super) struct Capture {
+    target: Arc<AtomicU64>,
     events: Receiver<PresentEvent>,
     gpu: Receiver<(u64, u64)>,
     gpu_enabled: bool,
@@ -82,33 +84,38 @@ pub(super) struct Capture {
     ticks_per_second: u64,
     trace: PROCESSTRACE_HANDLE,
     session: Option<Session>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<u32>>,
 }
 
 impl Capture {
-    pub(super) fn start(pid: u32) -> io::Result<Self> {
+    pub(super) fn start(pid: Option<u32>) -> Result<Self, CaptureFailure> {
         let mut frequency = 0;
         if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 || frequency <= 0 {
-            return Err(io::Error::last_os_error());
+            return Err(CaptureFailure::trace(
+                "QueryPerformanceFrequency",
+                io::Error::last_os_error(),
+            ));
         }
 
         let session = Session::start()?;
-        session.enable(
-            pid,
-            &DXGI,
-            [DXGI_START, DXGI_STOP, DXGI_MPO_START, DXGI_MPO_STOP],
-        )?;
-        session.enable(pid, &D3D9, [D3D9_START, D3D9_STOP])?;
+        // An armed session without an application has no providers. Passing
+        // zero into enable() would instead remove the PID filter.
+        if let Some(pid) = pid {
+            session.filter(pid, false)?;
+        }
+        let pid = pid.unwrap_or_default();
 
         let (sender, events) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let loss = Arc::new(AtomicBool::new(false));
         let (gpu_sender, gpu) = mpsc::sync_channel(16384);
         let gpu_loss = Arc::new(AtomicBool::new(false));
+        let target = Arc::new(AtomicU64::new(u64::from(pid)));
         let context = Context {
             gpu: gpu_sender,
             gpu_loss: Arc::clone(&gpu_loss),
             packets: Packets::default(),
-            pid,
+            target: target.clone(),
+            observed: u64::from(pid),
             events: sender,
             loss: Arc::clone(&loss),
         };
@@ -116,19 +123,25 @@ impl Capture {
         let (startup, ready) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("argos-present-etw".into())
-            .spawn(move || consume(name, context, startup))?;
+            .spawn(move || consume(name, context, startup))
+            .map_err(|e| CaptureFailure::trace("Thread ETW", e))?;
         let trace = match ready.recv() {
             Ok(Ok(trace)) => trace,
-            result => {
+            Ok(Err(error)) => {
                 let _ = worker.join();
-                return Err(result
-                    .ok()
-                    .and_then(Result::err)
-                    .unwrap_or_else(|| io::Error::other("falha ao iniciar a leitura de quadros")));
+                return Err(CaptureFailure::trace("OpenTraceW", error));
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(CaptureFailure::trace(
+                    "Thread ETW",
+                    io::Error::other("falha ao iniciar a leitura de quadros"),
+                ));
             }
         };
 
         Ok(Self {
+            target,
             events,
             gpu,
             gpu_enabled: false,
@@ -139,6 +152,27 @@ impl Capture {
             session: Some(session),
             worker: Some(worker),
         })
+    }
+
+    // EnableTraceEx2 replaces the complete filter for each provider. Publish
+    // the PID only after both succeed. The caller drops a partially updated
+    // capture on error. A generation also invalidates pending A -> B -> A work.
+    pub(super) fn retarget(&mut self, pid: Option<u32>) -> Result<(), CaptureFailure> {
+        let session = self.session.as_ref().expect("active ETW session");
+        if let Some(pid) = pid {
+            session.filter(pid, true)?;
+            publish_target(&self.target, pid);
+        } else {
+            publish_target(&self.target, 0);
+            session
+                .disable(&DXGI)
+                .map_err(|e| CaptureFailure::trace("Pausa DXGI", e))?;
+            session
+                .disable(&D3D9)
+                .map_err(|e| CaptureFailure::trace("Pausa D3D9", e))?;
+            self.configure_gpu(false);
+        }
+        Ok(())
     }
 
     pub(super) fn configure_gpu(&mut self, enabled: bool) {
@@ -154,11 +188,7 @@ impl Capture {
             // Failure here must leave the normal DXGI/D3D9 capture operational.
             let _ = session.enable(0, &DXGKRNL, [175, 177, 178, 180]);
         } else {
-            unsafe {
-                EnableTraceEx2(session.handle, &DXGKRNL,
-                windows_sys::Win32::System::Diagnostics::Etw::EVENT_CONTROL_CODE_DISABLE_PROVIDER,
-                0, 0, 0, 0, null())
-            };
+            let _ = session.disable(&DXGKRNL);
         }
     }
 
@@ -190,6 +220,12 @@ impl Capture {
 
     pub(super) fn try_recv(&self) -> Result<PresentEvent, TryRecvError> {
         self.events.try_recv()
+    }
+
+    // Only after the channel disconnects. The sender belongs to consume().
+    pub(super) fn exit_error(&mut self) -> Option<io::Error> {
+        let status = self.worker.take()?.join().ok()?;
+        (status != ERROR_SUCCESS).then(|| io::Error::from_raw_os_error(status as i32))
     }
 
     pub(super) fn take_loss(&self) -> bool {
@@ -248,27 +284,66 @@ struct Session {
 }
 
 impl Session {
-    fn start() -> io::Result<Self> {
+    fn start() -> Result<Self, CaptureFailure> {
         let lock = SessionLock::acquire()?;
         let mut name = [0; SESSION_NAME_CAPACITY];
         for (destination, unit) in name.iter_mut().zip(SESSION_NAME.encode_utf16()) {
             *destination = unit;
         }
         let mut handle = CONTROLTRACE_HANDLE::default();
-        let mut result = start_session(&mut handle, &name);
+        let result = start_session(&mut handle, &name);
         if result == ERROR_ALREADY_EXISTS {
             // The mutex is exclusive, so the session with this name was left by an older ARGOS.
             let stopped = stop_session(CONTROLTRACE_HANDLE::default(), name.as_ptr());
             if !matches!(stopped, ERROR_WMI_INSTANCE_NOT_FOUND | ERROR_MORE_DATA) {
-                status(stopped)?;
+                status(stopped).map_err(|e| CaptureFailure::trace("ControlTraceW STOP", e))?;
             }
-            result = start_session(&mut handle, &name);
+            status(start_session(&mut handle, &name))
+                .map_err(|e| CaptureFailure::trace("StartTraceW após STOP", e))?;
+        } else {
+            status(result).map_err(|e| CaptureFailure::trace("StartTraceW", e))?;
         }
-        status(result)?;
         Ok(Self {
             handle,
             name,
             _lock: lock,
+        })
+    }
+
+    fn filter(&self, pid: u32, updating: bool) -> Result<(), CaptureFailure> {
+        if pid == 0 {
+            return Err(CaptureFailure::Process(None));
+        }
+        let (dxgi, d3d9) = if updating {
+            (
+                "EnableTraceEx2 DXGI (troca de PID)",
+                "EnableTraceEx2 D3D9 (troca de PID)",
+            )
+        } else {
+            ("EnableTraceEx2 DXGI", "EnableTraceEx2 D3D9")
+        };
+        self.enable(
+            pid,
+            &DXGI,
+            [DXGI_START, DXGI_STOP, DXGI_MPO_START, DXGI_MPO_STOP],
+        )
+        .map_err(|e| CaptureFailure::trace(dxgi, e))?;
+        self.enable(pid, &D3D9, [D3D9_START, D3D9_STOP])
+            .map_err(|e| CaptureFailure::trace(d3d9, e))
+    }
+
+    fn disable(&self, provider: &GUID) -> io::Result<()> {
+        status(unsafe {
+            EnableTraceEx2(
+                self.handle,
+                provider,
+                EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+                0,
+                0,
+                0,
+                0,
+                null(),
+            )
         })
     }
 
@@ -363,14 +438,20 @@ struct SessionLock {
 }
 
 impl SessionLock {
-    fn acquire() -> io::Result<Self> {
+    fn acquire() -> Result<Self, CaptureFailure> {
         // Win32 mutexes allow their owning thread to acquire them again.
         if SESSION_LOCK_HELD.get() {
-            return Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32));
+            return Err(CaptureFailure::trace(
+                "Mutex ARGOS",
+                io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32),
+            ));
         }
         let handle = unsafe { CreateMutexW(null(), 0, MUTEX_NAME) };
         if handle.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(CaptureFailure::trace(
+                "CreateMutexW",
+                io::Error::last_os_error(),
+            ));
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
@@ -381,8 +462,14 @@ impl SessionLock {
                     _owner: PhantomData,
                 })
             }
-            WAIT_TIMEOUT => Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32)),
-            _ => Err(io::Error::last_os_error()),
+            WAIT_TIMEOUT => Err(CaptureFailure::trace(
+                "WaitForSingleObject",
+                io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32),
+            )),
+            _ => Err(CaptureFailure::trace(
+                "WaitForSingleObject",
+                io::Error::last_os_error(),
+            )),
         }
     }
 }
@@ -454,8 +541,15 @@ impl Packets {
     }
 }
 
+fn publish_target(target: &AtomicU64, pid: u32) {
+    // Single writer (the controller), one read per callback on the consumer.
+    let generation = (target.load(Ordering::Relaxed) >> 32).wrapping_add(1);
+    target.store((generation << 32) | u64::from(pid), Ordering::Release);
+}
+
 struct Context {
-    pid: u32,
+    target: Arc<AtomicU64>,
+    observed: u64,
     gpu: SyncSender<(u64, u64)>,
     gpu_loss: Arc<AtomicBool>,
     packets: Packets,
@@ -463,11 +557,22 @@ struct Context {
     loss: Arc<AtomicBool>,
 }
 
+impl Context {
+    fn pid(&mut self) -> u32 {
+        let target = self.target.load(Ordering::Acquire);
+        if target != self.observed {
+            self.observed = target;
+            self.packets.submitted.clear();
+        }
+        target as u32
+    }
+}
+
 fn consume(
     mut name: [u16; SESSION_NAME_CAPACITY],
     context: Context,
     startup: SyncSender<io::Result<PROCESSTRACE_HANDLE>>,
-) {
+) -> u32 {
     let mut context = Box::new(context);
     let mut logfile = EVENT_TRACE_LOGFILEW {
         LoggerName: name.as_mut_ptr(),
@@ -485,15 +590,15 @@ fn consume(
     let trace = unsafe { OpenTraceW(&mut logfile) };
     if trace.Value == usize::MAX as u64 {
         let _ = startup.send(Err(io::Error::last_os_error()));
-        return;
+        return ERROR_SUCCESS;
     }
     if startup.send(Ok(trace)).is_err() {
         unsafe { CloseTrace(trace) };
-        return;
+        return ERROR_SUCCESS;
     }
 
     // The caller owns the consumer handle. The callback context lives until processing returns.
-    unsafe { ProcessTrace(&trace, 1, null(), null()) };
+    unsafe { ProcessTrace(&trace, 1, null(), null()) }
 }
 
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
@@ -505,6 +610,10 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         return;
     };
     let header = &record.EventHeader;
+    let pid = context.pid();
+    if pid == 0 {
+        return;
+    }
     let descriptor = &header.EventDescriptor;
     if same_provider(&header.ProviderId, &LOST_EVENT) && matches!(descriptor.Opcode, 32 | 33) {
         context.loss.store(true, Ordering::Relaxed);
@@ -527,7 +636,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         if let Some(span) = context.packets.record(
             descriptor.Id,
             header.TimeStamp as u64,
-            header.ProcessId == context.pid,
+            header.ProcessId == pid,
             width,
             data,
         ) && context.gpu.try_send(span).is_err()
@@ -536,7 +645,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         }
         return;
     }
-    if header.ProcessId != context.pid {
+    if header.ProcessId != pid {
         return;
     }
 
@@ -616,6 +725,50 @@ fn status(code: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_pid_rejects_late_presents_and_resets_submissions_even_on_return() {
+        let target = Arc::new(AtomicU64::new(7));
+        let (events, rx) = mpsc::sync_channel(8);
+        let mut ctx = Context {
+            target: target.clone(),
+            observed: 7,
+            gpu: mpsc::sync_channel(1).0,
+            gpu_loss: Arc::default(),
+            packets: Packets::default(),
+            events,
+            loss: Arc::default(),
+        };
+        let send = |context: &mut Context, pid: u32, tick: i64| {
+            let mut payload = [0u8; 4];
+            let mut record = EVENT_RECORD {
+                UserContext: (context as *mut Context).cast(),
+                UserData: payload.as_mut_ptr().cast(),
+                UserDataLength: 4,
+                ..Default::default()
+            };
+            record.EventHeader.ProcessId = pid;
+            record.EventHeader.TimeStamp = tick;
+            record.EventHeader.ProviderId = DXGI;
+            record.EventHeader.EventDescriptor.Id = DXGI_STOP;
+            unsafe { on_event(&raw mut record) };
+        };
+        send(&mut ctx, 7, 100);
+        assert_eq!(rx.try_recv().unwrap().tick, 100);
+        ctx.packets.submitted.insert((2, 1), Some(101));
+        publish_target(&target, 42);
+        send(&mut ctx, 7, 102);
+        send(&mut ctx, 42, 103);
+        assert_eq!(rx.try_recv().unwrap().tick, 103);
+        assert!(rx.try_recv().is_err());
+        assert!(ctx.packets.submitted.is_empty());
+        ctx.packets.submitted.insert((2, 1), Some(104));
+        publish_target(&target, 7);
+        publish_target(&target, 42);
+        send(&mut ctx, 42, 105);
+        assert!(ctx.packets.submitted.is_empty());
+        assert_eq!(rx.try_recv().unwrap().tick, 105);
+    }
 
     #[test]
     fn dma_is_matched_to_the_submitting_process_and_sequence() {

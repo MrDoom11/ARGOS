@@ -22,10 +22,15 @@ const MAX_TIMINGS: usize = 2048;
 const MAX_EVENTS_PER_READ: usize = 8192;
 const CAPTURE_RETRY: Duration = Duration::from_secs(5);
 const ACTIVE: &str = "Capturando apresentações DirectX";
-const WAITING: &str = "Aguardando apresentações DirectX do processo";
-const ACCESS_DENIED: &str = "Captura requer administrador ou Performance Log Users";
+pub(crate) const WAITING: &str = "Aguardando o primeiro quadro DirectX";
+pub(crate) const NO_ACTIVITY: &str = "Sem atividade gráfica DirectX detectada";
+pub(crate) const LOCKED: &str = "Sessão do Windows bloqueada";
+pub(crate) const WARMING: &str = "Aguardando outro quadro para calcular FPS";
+pub(crate) const NO_FRAMES: &str = "Sem novos quadros DirectX";
+pub(crate) const IDLE: &str = "Possível ociosidade após 10 s sem novos quadros";
+const ACCESS_DENIED: &str = "Windows negou acesso à captura ETW. Nova tentativa automática";
 const CAPTURE_ENDED: &str = "Captura interrompida. Tentando reconectar";
-const PROCESS_ENDED: &str = "O processo selecionado foi encerrado";
+pub(crate) const PROCESS_ENDED: &str = "O processo selecionado foi encerrado";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FrameTarget {
@@ -58,29 +63,40 @@ pub(crate) enum Sample {
 
 #[derive(Clone, Copy)]
 pub(crate) enum CaptureFailure {
-    Permission,
+    Trace {
+        stage: &'static str,
+        code: Option<i32>,
+        denied: bool,
+        busy: bool,
+    },
+    Process(Option<i32>),
     Retryable(&'static str),
     Other(&'static str),
 }
 
 impl CaptureFailure {
-    fn from_trace_error(error: io::Error) -> Self {
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => Self::Permission,
-            io::ErrorKind::AlreadyExists => {
-                Self::Retryable("Outra instância do ARGOS já está capturando quadros")
-            }
-            _ if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => Self::Permission,
-            _ => Self::Other("Windows não conseguiu iniciar a captura de quadros"),
+    fn trace(stage: &'static str, error: io::Error) -> Self {
+        let code = error.raw_os_error();
+        Self::Trace {
+            stage,
+            code,
+            denied: error.kind() == io::ErrorKind::PermissionDenied
+                || code == Some(ERROR_PRIVILEGE_NOT_HELD as i32),
+            busy: error.kind() == io::ErrorKind::AlreadyExists,
         }
+    }
+    pub(crate) fn retryable(self) -> bool {
+        matches!(self, Self::Retryable(_) | Self::Trace { .. })
     }
 }
 
 pub(crate) struct FrameSampler {
-    pid: u32,
-    target: Option<ProcessTarget>,
+    pid: Option<u32>,
+    attempted: bool,
     capture: Result<ActiveCapture, CaptureFailure>,
     retry_at: Option<Instant>,
+    retry_delay: Duration,
+    diagnostics: (bool, bool),
 }
 
 struct ActiveCapture {
@@ -88,6 +104,7 @@ struct ActiveCapture {
     delivery: Delivery,
     presents: Presents,
     clock: (u64, Instant),
+    lock_check: Option<(Instant, bool)>,
 }
 
 // ETW's automatic timer cannot express subsecond intervals. Give the consumer
@@ -124,23 +141,71 @@ impl Delivery {
 }
 
 impl FrameSampler {
-    pub(crate) fn start(pid: u32) -> Self {
-        let target = ProcessTarget::open(pid).ok();
-        let capture = if target.is_some() {
-            ActiveCapture::start(pid)
-        } else {
-            Err(CaptureFailure::Other("Processo indisponível para captura"))
-        };
-        let retry_at = retry_deadline(&capture, Instant::now());
+    pub(crate) fn start(
+        pid: u32,
+        process: &io::Result<ProcessTarget>,
+        previous: Option<Self>,
+    ) -> Self {
+        match process {
+            Ok(_) => Self::target(Some(pid), previous),
+            Err(error) => Self::new(
+                Some(pid),
+                Err(CaptureFailure::Process(error.raw_os_error())),
+            ),
+        }
+    }
+
+    pub(crate) fn standby(previous: Option<Self>) -> Self {
+        Self::target(None, previous)
+    }
+
+    fn target(pid: Option<u32>, previous: Option<Self>) -> Self {
+        // Changing focus cannot turn a cached Windows refusal into another
+        // attempt. The next retry uses the latest target, even after A → B → A.
+        if let Some(mut old) = previous {
+            if old.retry_at.is_some() {
+                old.pid = pid;
+                old.attempted = false;
+                old.diagnostics = (false, false);
+                return old;
+            }
+            if let Ok(active) = old.capture {
+                return Self::new(pid, active.retarget(pid));
+            }
+        }
+        Self::new(pid, ActiveCapture::start(pid))
+    }
+
+    fn new(pid: Option<u32>, capture: Result<ActiveCapture, CaptureFailure>) -> Self {
+        let retry_at = retry_deadline(&capture, Instant::now(), CAPTURE_RETRY);
         Self {
             pid,
-            target,
+            attempted: true,
             capture,
             retry_at,
+            retry_delay: CAPTURE_RETRY,
+            diagnostics: (false, false),
+        }
+    }
+
+    pub(crate) fn take_attempt(&mut self) -> bool {
+        std::mem::take(&mut self.attempted)
+    }
+
+    pub(crate) fn log_state(&self) -> &'static str {
+        if self.capture.is_ok() && self.pid.is_none() {
+            "sessão preparada sem alvo"
+        } else if self.capture.is_ok() {
+            "sessão ativa"
+        } else if self.retry_at.is_some() {
+            "espera anterior ao log"
+        } else {
+            "captura suspensa"
         }
     }
 
     pub(crate) fn configure(&mut self, gpu: bool, low: bool) {
+        self.diagnostics = (gpu, low);
         if let Ok(active) = &mut self.capture {
             active.capture.configure_gpu(gpu);
             active.presents.low_enabled = low;
@@ -166,30 +231,29 @@ impl FrameSampler {
         }
     }
 
+    pub(crate) fn retry_if_due(&mut self) {
+        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.attempted = true;
+            self.capture = ActiveCapture::start(self.pid);
+            self.retry_delay = next_retry_delay(self.retry_delay, self.capture.is_ok());
+            self.retry_at = retry_deadline(&self.capture, Instant::now(), self.retry_delay);
+            self.configure(self.diagnostics.0, self.diagnostics.1);
+        }
+    }
+
     pub(crate) fn sample(
         &mut self,
         interval: Duration,
         record: impl FnMut(Instant, [Option<f64>; SENSOR_COUNT]),
     ) -> Sample {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| !target.is_running())
-        {
-            self.target = None;
-            self.capture = Err(CaptureFailure::Other(PROCESS_ENDED));
-            self.retry_at = None;
-        }
-        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
-            self.capture = ActiveCapture::start(self.pid);
-            self.retry_at = retry_deadline(&self.capture, Instant::now());
-        }
+        self.retry_if_due();
         match &mut self.capture {
             Ok(capture) => match capture.sample(interval, record) {
                 Ok(sample) => sample,
                 Err(failure) => {
+                    self.attempted = true;
                     self.capture = Err(failure);
-                    self.retry_at = retry_deadline(&self.capture, Instant::now());
+                    self.retry_at = retry_deadline(&self.capture, Instant::now(), self.retry_delay);
                     Sample::Unavailable(failure)
                 }
             },
@@ -198,11 +262,24 @@ impl FrameSampler {
     }
 }
 
+fn next_retry_delay(previous: Duration, recovered: bool) -> Duration {
+    if recovered {
+        CAPTURE_RETRY
+    } else {
+        (previous * 2).min(Duration::from_secs(60))
+    }
+}
+
 fn retry_deadline(
     capture: &Result<ActiveCapture, CaptureFailure>,
     now: Instant,
+    delay: Duration,
 ) -> Option<Instant> {
-    matches!(capture, Err(CaptureFailure::Retryable(_))).then_some(now + CAPTURE_RETRY)
+    capture
+        .as_ref()
+        .err()
+        .filter(|e| e.retryable())
+        .map(|_| now + delay)
 }
 
 impl Sample {
@@ -213,24 +290,60 @@ impl Sample {
             | Self::Unavailable(
                 CaptureFailure::Retryable(reason) | CaptureFailure::Other(reason),
             ) => reason,
-            Self::Unavailable(CaptureFailure::Permission) => ACCESS_DENIED,
+            Self::Unavailable(CaptureFailure::Process(_)) => {
+                "Windows não permitiu acompanhar o processo"
+            }
+            Self::Unavailable(CaptureFailure::Trace { denied: true, .. }) => ACCESS_DENIED,
+            Self::Unavailable(CaptureFailure::Trace { busy: true, .. }) => {
+                "Sessão de quadros ocupada. Tentando reconectar"
+            }
+            Self::Unavailable(CaptureFailure::Trace { .. }) => {
+                "Falha na captura ETW. Tentando reconectar"
+            }
         }
     }
-
     pub(crate) fn requires_admin(&self) -> bool {
-        matches!(self, Self::Unavailable(CaptureFailure::Permission))
+        matches!(
+            self,
+            Self::Unavailable(CaptureFailure::Trace { denied: true, .. })
+        )
+    }
+    pub(crate) fn diagnostic(&self) -> Option<String> {
+        let failure = match self {
+            Self::Unavailable(failure) => failure,
+            Self::Waiting(reason) => {
+                return Some(format!("pendente · {reason}"));
+            }
+            _ => return None,
+        };
+        let (stage, code) = match *failure {
+            CaptureFailure::Trace { stage, code, .. } => (stage, code),
+            CaptureFailure::Process(code) => ("OpenProcess", code),
+            _ => return Some(format!("indisponível · {}", self.status())),
+        };
+        let win32 = code.map(|n| format!(" · Win32 {n}")).unwrap_or_default();
+        Some(format!("indisponível · {stage}{win32} · {}", self.status()))
     }
 }
 
 impl ActiveCapture {
-    fn start(pid: u32) -> Result<Self, CaptureFailure> {
-        let capture = Capture::start(pid).map_err(CaptureFailure::from_trace_error)?;
+    fn start(pid: Option<u32>) -> Result<Self, CaptureFailure> {
+        Self::fresh(Capture::start(pid)?)
+    }
+
+    fn retarget(mut self, pid: Option<u32>) -> Result<Self, CaptureFailure> {
+        self.capture.retarget(pid)?;
+        Self::fresh(self.capture)
+    }
+
+    fn fresh(capture: Capture) -> Result<Self, CaptureFailure> {
         let presents = Presents::new(capture.ticks_per_second());
         Ok(Self {
             capture,
             delivery: Delivery::default(),
             presents,
             clock: (counter()?, Instant::now()),
+            lock_check: None,
         })
     }
 
@@ -242,18 +355,24 @@ impl ActiveCapture {
         let mut lost = self.capture.take_loss();
         for _ in 0..MAX_EVENTS_PER_READ {
             match self.capture.try_recv() {
-                Ok(event) if !lost => self.presents.record(event),
+                // The ETW delivery queue can still contain the previous PID's
+                // frames. All timestamps use QPC, including the new baseline.
+                Ok(event) if !lost && event.tick >= self.clock.0 => self.presents.record(event),
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if let Some(error) = self.capture.exit_error() {
+                        return Err(CaptureFailure::trace("ProcessTrace", error));
+                    }
                     return Err(CaptureFailure::Retryable(CAPTURE_ENDED));
                 }
             }
         }
-        if self
-            .capture
-            .drain_gpu(|start, end| add_span(&mut self.presents.busy, start, end))
-        {
+        if self.capture.drain_gpu(|start, end| {
+            if start >= self.clock.0 {
+                add_span(&mut self.presents.busy, start, end);
+            }
+        }) {
             self.presents.busy.clear();
         }
         lost |= self.capture.take_loss();
@@ -265,7 +384,8 @@ impl ActiveCapture {
         }
         let (origin, instant) = self.clock;
         let frequency = self.presents.frequency as f64;
-        let active = self.presents.measure(counter()?, interval, |tick, values| {
+        let now = counter()?;
+        let active = self.presents.measure(now, interval, |tick, values| {
             let offset = Duration::from_secs_f64(tick.abs_diff(origin) as f64 / frequency);
             let at = if tick >= origin {
                 instant + offset
@@ -275,9 +395,18 @@ impl ActiveCapture {
             record(at, values);
         });
         Ok(if active {
+            self.lock_check = None;
             Sample::Measured
         } else {
-            Sample::Waiting(WAITING)
+            let locked = match self.lock_check {
+                Some((at, state)) if at.elapsed() < Duration::from_secs(5) => state,
+                _ => {
+                    let state = process::session_locked();
+                    self.lock_check = Some((Instant::now(), state));
+                    state
+                }
+            };
+            Sample::Waiting(self.presents.wait_reason(now, origin, locked))
         })
     }
 }
@@ -357,6 +486,7 @@ fn low_fps(deltas: &mut [u64], frequency: u64) -> Option<f64> {
 
 struct Presents {
     frequency: u64,
+    last_submission: u64,
     pending: HashMap<(Runtime, u32), Start>,
     streams: HashMap<Stream, VecDeque<Timing>>,
     selected: Option<Stream>,
@@ -368,9 +498,28 @@ struct Presents {
 }
 
 impl Presents {
+    fn wait_reason(&self, now: u64, origin: u64, locked: bool) -> &'static str {
+        if locked {
+            return LOCKED;
+        }
+        match self.consumed {
+            None if now.saturating_sub(origin) >= 10 * self.frequency => NO_ACTIVITY,
+            None => WAITING,
+            Some((last, _))
+                if self.pending.is_empty()
+                    && now.saturating_sub(last.max(self.last_submission))
+                        >= 10 * self.frequency =>
+            {
+                IDLE
+            }
+            Some(_) => NO_FRAMES,
+        }
+    }
+
     fn new(frequency: u64) -> Self {
         Self {
             frequency,
+            last_submission: 0,
             pending: HashMap::new(),
             streams: HashMap::new(),
             selected: None,
@@ -383,6 +532,7 @@ impl Presents {
     }
 
     fn clear(&mut self) {
+        self.last_submission = 0;
         self.pending.clear();
         self.busy.clear();
         self.deltas.clear();
@@ -399,6 +549,7 @@ impl Presents {
                 self.pending.remove(&thread);
                 // DXGI_PRESENT_TEST checks status without presenting a frame.
                 if swap_chain != 0 && !(event.runtime == Runtime::Dxgi && flags & 1 != 0) {
+                    self.last_submission = self.last_submission.max(event.tick);
                     if self.pending.len() == MAX_PENDING {
                         self.pending.clear();
                     }
@@ -607,52 +758,136 @@ mod tests {
     const ONE_SECOND: Duration = Duration::from_secs(1);
 
     #[test]
-    fn frames_require_administrator_only_after_a_permissions_failure() {
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
-
+    fn frames_report_the_failing_stage_and_restrict_retries_to_capture_errors() {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         for code in [ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD] {
-            let failure =
-                CaptureFailure::from_trace_error(io::Error::from_raw_os_error(code as i32));
+            let failure = CaptureFailure::trace("DXGI", io::Error::from_raw_os_error(code as i32));
             let sample = Sample::Unavailable(failure);
             assert!(sample.requires_admin());
             assert_eq!(sample.status(), ACCESS_DENIED);
+            assert!(
+                sample
+                    .diagnostic()
+                    .unwrap()
+                    .contains(&format!("DXGI · Win32 {code}"))
+            );
+            assert!(failure.retryable());
         }
-        let busy = CaptureFailure::from_trace_error(io::Error::from_raw_os_error(
-            ERROR_ALREADY_EXISTS as i32,
-        ));
-        assert!(!Sample::Unavailable(busy).requires_admin());
-        assert!(!Sample::Waiting(WAITING).requires_admin());
+        let process = Sample::Unavailable(CaptureFailure::Process(Some(5)));
+        assert!(!process.requires_admin());
+        assert!(
+            process
+                .diagnostic()
+                .unwrap()
+                .contains("OpenProcess · Win32 5")
+        );
+        assert_eq!(
+            Sample::Waiting(WAITING).diagnostic(),
+            Some(format!("pendente · {WAITING}"))
+        );
         assert!(!Sample::Measured.requires_admin());
     }
 
     #[test]
-    fn retries_busy_and_interrupted_capture_with_a_backoff() {
-        use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    #[ignore = "local Windows ETW diagnostic on the test process only"]
+    fn local_frame_recovery_and_diagnostics() {
+        let pid = Some(std::process::id());
+        let mut sampler = FrameSampler {
+            pid,
+            attempted: false,
+            capture: Err(CaptureFailure::Retryable(CAPTURE_ENDED)),
+            retry_at: Some(Instant::now()),
+            retry_delay: CAPTURE_RETRY,
+            diagnostics: (false, true),
+        };
+        let sample = sampler.sample(ONE_SECOND, |_, _| {});
+        println!("ETW: {} {:?}", sample.status(), sample.diagnostic());
+        match sampler.capture {
+            Ok(active) => assert!(active.presents.low_enabled),
+            Err(error) => {
+                assert!(sample.diagnostic().is_some());
+                assert_eq!(error.retryable(), sampler.retry_at.is_some());
+                assert!(matches!(error, CaptureFailure::Trace { .. }));
+            }
+        }
+    }
 
+    #[test]
+    fn retries_busy_and_interrupted_capture_with_a_backoff() {
         let now = Instant::now();
-        let busy = CaptureFailure::from_trace_error(io::Error::from_raw_os_error(
-            ERROR_ALREADY_EXISTS as i32,
-        ));
-        for failure in [busy, CaptureFailure::Retryable(CAPTURE_ENDED)] {
+        for failure in [
+            CaptureFailure::trace("ETW", io::Error::from_raw_os_error(183)),
+            CaptureFailure::trace("DXGI", io::Error::from_raw_os_error(1450)),
+            CaptureFailure::Retryable(CAPTURE_ENDED),
+        ] {
             let capture = Err(failure);
             let mut sampler = FrameSampler {
-                pid: std::process::id(),
-                target: Some(ProcessTarget::open(std::process::id()).unwrap()),
-                retry_at: retry_deadline(&capture, now),
+                pid: Some(std::process::id()),
+                attempted: false,
+                retry_at: retry_deadline(&capture, now, CAPTURE_RETRY),
                 capture,
+                retry_delay: CAPTURE_RETRY,
+                diagnostics: (false, false),
             };
             assert_eq!(sampler.retry_at, Some(now + CAPTURE_RETRY));
             assert!(matches!(
                 sampler.sample(ONE_SECOND, |_, _| unreachable!()),
-                Sample::Unavailable(CaptureFailure::Retryable(_))
+                Sample::Unavailable(_)
             ));
             assert_eq!(sampler.retry_at, Some(now + CAPTURE_RETRY));
         }
-        assert_eq!(retry_deadline(&Err(CaptureFailure::Permission), now), None);
         assert_eq!(
-            retry_deadline(&Err(CaptureFailure::Other(PROCESS_ENDED)), now),
+            retry_deadline(
+                &Err(CaptureFailure::Other(PROCESS_ENDED)),
+                now,
+                CAPTURE_RETRY
+            ),
             None
         );
+    }
+
+    #[test]
+    fn etw_denial_keeps_one_deadline_across_focus_changes_and_resets_after_success() {
+        let denied = CaptureFailure::trace("StartTraceW", io::Error::from_raw_os_error(5));
+        let mut sampler = FrameSampler::new(Some(123), Err(denied));
+        let deadline = sampler.retry_at.unwrap();
+        assert!(sampler.take_attempt());
+        let standby = FrameSampler::standby(Some(sampler));
+        assert_eq!(standby.pid, None);
+        assert_eq!(standby.retry_at, Some(deadline));
+        let mut next = FrameSampler::target(Some(456), Some(standby));
+        assert_eq!(next.pid, Some(456));
+        assert_eq!(next.retry_at, Some(deadline));
+        assert!(!next.take_attempt());
+        assert!(matches!(
+            next.sample(ONE_SECOND, |_, _| unreachable!()),
+            Sample::Unavailable(_)
+        ));
+        assert!(!next.take_attempt());
+        let mut delay = next.retry_delay;
+        for secs in [5, 10, 20, 40, 60, 60] {
+            assert_eq!(delay, Duration::from_secs(secs));
+            delay = next_retry_delay(delay, false);
+        }
+        assert_eq!(next_retry_delay(delay, true), CAPTURE_RETRY);
+    }
+
+    #[test]
+    fn only_a_previously_active_and_quiet_stream_can_suggest_idle() {
+        let mut p = Presents::new(1000);
+        assert_eq!(p.wait_reason(55_000, 45_001, false), WAITING);
+        assert_eq!(p.wait_reason(55_000, 45_000, false), NO_ACTIVITY);
+        assert_eq!(p.wait_reason(55_000, 45_000, true), LOCKED);
+        present(&mut p, 1, 10, 100, 0);
+        present(&mut p, 1, 10, 120, 0);
+        assert!(batch(&mut p, 121, ONE_SECOND)[0].1[0].is_some());
+        assert!(batch(&mut p, 3000, ONE_SECOND).is_empty());
+        assert_eq!(p.wait_reason(10_119, 0, false), NO_FRAMES);
+        assert_eq!(p.wait_reason(10_120, 0, false), IDLE);
+        pair(&mut p, Runtime::Dxgi, 1, 10, 10_121, 1, (0, -1));
+        assert_eq!(p.wait_reason(10_125, 0, false), NO_FRAMES);
+        p.clear();
+        assert_eq!(p.wait_reason(44_000, 44_000, false), WAITING);
     }
 
     #[test]

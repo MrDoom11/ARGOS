@@ -140,6 +140,7 @@ fn command_line<'a>(args: impl Iterator<Item = &'a OsStr>) -> io::Result<Vec<u16
 
 enum DesktopTarget<'a> {
     Link(&'static str),
+    Folder(&'a Path),
     Update {
         program: &'a Path,
         parameters: &'a [u16],
@@ -151,12 +152,29 @@ pub(crate) fn open_link(
     url: &'static str,
     direct: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    open_target(DesktopTarget::Link(url), || direct(url))
+}
+
+pub(crate) fn open_folder(
+    folder: &Path,
+    direct: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(io::Error::other("Pasta de logs indisponível."));
+    }
+    open_target(DesktopTarget::Folder(folder), direct)
+}
+
+fn open_target(
+    target: DesktopTarget<'_>,
+    direct: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     open_link_with(
         instance::process_is_elevated(unsafe { GetCurrentProcess() }),
-        || direct(url),
+        direct,
         || {
             verify_desktop_account()?;
-            run_on_desktop(DesktopTarget::Link(url))
+            run_on_desktop(target)
         },
     )
 }
@@ -269,10 +287,17 @@ fn execute_from_desktop(target: DesktopTarget<'_>) -> windows::core::Result<()> 
         let app: IShellDispatch2 = folder.Application()?.cast()?;
         let verb = VARIANT::from("open");
         match target {
-            // Let Explorer resolve the HTTPS association. The URL is the complete
-            // target, with no command line, executable path or working directory.
+            // Let Explorer open the HTTPS link or local log folder as a single
+            // target, with no command line or working directory.
             DesktopTarget::Link(url) => app.ShellExecute(
                 &BSTR::from(url),
+                &empty,
+                &empty,
+                &verb,
+                &VARIANT::from(SW_SHOWNORMAL),
+            ),
+            DesktopTarget::Folder(directory) => app.ShellExecute(
+                &path(directory),
                 &empty,
                 &empty,
                 &verb,

@@ -16,7 +16,7 @@ Uso: argos [--gpu ÍNDICE] [--samples N] [--interval-ms MS]
      argos watch [OPÇÕES]
      argos gui [--gpu ÍNDICE]
 
-  --gpu ÍNDICE      Selecione NVIDIA com 0 ou nvidia:0 e Radeon com amd:0.
+  --gpu ÍNDICE      Selecione NVIDIA com 0 ou nvidia:0, Radeon com amd:0 ou Intel com intel:0.
                     Sem seleção, consulta todas as GPUs encontradas.
   --samples N       Número de intervalos GPM por GPU (padrão: 1).
   --interval-ms MS  Tempo entre amostras GPM (padrão: 1000, mínimo: 101).
@@ -30,7 +30,7 @@ pub(crate) const GUI_HELP: &str = "ARGOS — janela de monitoramento
 
 Uso: argos gui [--gpu ÍNDICE]
 
-  --gpu ÍNDICE  Selecione NVIDIA com 0 ou nvidia:0 e Radeon com amd:0.
+  --gpu ÍNDICE  Selecione NVIDIA com 0 ou nvidia:0, Radeon com amd:0 ou Intel com intel:0.
   -h, --help    Exibe esta ajuda.
 ";
 
@@ -39,7 +39,7 @@ pub(crate) const WATCH_HELP: &str = "ARGOS — coleta contínua (Ctrl+C para enc
 Uso: argos watch [--gpu ÍNDICE]... [--gpu-interval-ms MS] [--gpm-interval-ms MS]
                  [--system-interval-ms MS] [--duration-secs S]
 
-  --gpu ÍNDICE           Selecione NVIDIA com 0 ou nvidia:0 e Radeon com amd:0.
+  --gpu ÍNDICE           Selecione NVIDIA com 0 ou nvidia:0, Radeon com amd:0 ou Intel com intel:0.
                          Repita a opção para coletar de várias GPUs.
   --gpu-interval-ms MS   Intervalo dos sensores básicos da GPU (mínimo: 100).
   --gpm-interval-ms MS   Intervalo dos contadores GPM (mínimo: 101).
@@ -54,6 +54,7 @@ até os últimos 5 minutos de cada grupo.
 pub(crate) enum GpuIndex {
     Nvidia(u32),
     Radeon(u32),
+    Intel(u32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -233,7 +234,7 @@ fn read_gpu(
 }
 
 fn read_gpu_index(args: &mut impl Iterator<Item = OsString>) -> Result<GpuIndex, String> {
-    let invalid = "--gpu requer um índice NVIDIA ou um índice AMD, como 0 ou amd:0";
+    let invalid = "--gpu requer um índice de GPU, como 0, amd:0 ou intel:0";
     let value = args.next().ok_or(invalid)?;
     let text = value.to_str().ok_or(invalid)?;
     let (vendor, index) = text.split_once(':').unwrap_or(("nvidia", text));
@@ -241,6 +242,7 @@ fn read_gpu_index(args: &mut impl Iterator<Item = OsString>) -> Result<GpuIndex,
     match vendor {
         "nvidia" => Ok(GpuIndex::Nvidia(index)),
         "amd" => Ok(GpuIndex::Radeon(index)),
+        "intel" => Ok(GpuIndex::Intel(index)),
         _ => Err(invalid.into()),
     }
 }
@@ -451,7 +453,10 @@ mod tests {
                 ..
             })
         ));
-        for value in ["amd:", "amd:-1", "intel:0"] {
+        assert!(
+            matches!(parse(["watch", "--gpu", "intel:0", "--gpu", "amd:1"].map(OsString::from)), Ok(Command::Watch(WatchOptions { gpus, .. })) if gpus == [GpuIndex::Intel(0), GpuIndex::Radeon(1)])
+        );
+        for value in ["amd:", "amd:-1", "intel:", "intel:-1", "other:0"] {
             assert!(parse(["--gpu", value].map(OsString::from)).is_err());
         }
     }

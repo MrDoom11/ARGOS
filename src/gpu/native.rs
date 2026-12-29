@@ -53,6 +53,8 @@ fn adapter(id: &[u16]) -> Option<Adapter> {
         Vendor::Nvidia
     } else if pnp.starts_with(r"PCI\VEN_1002&") {
         Vendor::Radeon
+    } else if pnp.starts_with(r"PCI\VEN_8086&") {
+        Vendor::Intel
     } else {
         return None;
     };
@@ -71,6 +73,7 @@ fn adapter(id: &[u16]) -> Option<Adapter> {
         .unwrap_or_else(|| match vendor {
             Vendor::Nvidia => "NVIDIA".into(),
             Vendor::Radeon => "AMD Radeon".into(),
+            Vendor::Intel => "Intel".into(),
         });
     Some(Adapter {
         node,

@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use crate::adlx::{self, Adlx};
 use crate::cli::GpuIndex;
+use crate::intel;
 use crate::nvml::{self, Nvml};
 
 mod native;
@@ -11,10 +12,11 @@ mod native;
 pub(crate) enum Vendor {
     Nvidia,
     Radeon,
+    Intel,
 }
 
 impl Vendor {
-    pub(crate) const ALL: [Self; 2] = [Self::Nvidia, Self::Radeon];
+    pub(crate) const ALL: [Self; 3] = [Self::Nvidia, Self::Radeon, Self::Intel];
 }
 
 impl GpuIndex {
@@ -22,6 +24,7 @@ impl GpuIndex {
         match self {
             Self::Nvidia(_) => Vendor::Nvidia,
             Self::Radeon(_) => Vendor::Radeon,
+            Self::Intel(_) => Vendor::Intel,
         }
     }
 }
@@ -40,6 +43,7 @@ impl Selection {
             Self::Index(index) => Some(index.vendor()),
             Self::Device(id) if id.starts_with("nvidia:") => Some(Vendor::Nvidia),
             Self::Device(id) if id.starts_with("radeon:") => Some(Vendor::Radeon),
+            Self::Device(id) if id.starts_with("intel:") => Some(Vendor::Intel),
             _ => None,
         }
     }
@@ -121,6 +125,7 @@ fn device_id(index: GpuIndex, id: &str) -> String {
     match index {
         GpuIndex::Nvidia(_) => format!("nvidia:{id}"),
         GpuIndex::Radeon(_) => format!("radeon:{id}"),
+        GpuIndex::Intel(_) => format!("intel:{id}"),
     }
 }
 
@@ -128,6 +133,7 @@ fn index_label(index: GpuIndex) -> String {
     match index {
         GpuIndex::Nvidia(index) => format!("NVIDIA {index}"),
         GpuIndex::Radeon(index) => format!("Radeon {index}"),
+        GpuIndex::Intel(index) => format!("Intel {index}"),
     }
 }
 
@@ -135,6 +141,7 @@ fn session_id(index: GpuIndex) -> String {
     match index {
         GpuIndex::Nvidia(index) => format!("nvidia-session:{index}"),
         GpuIndex::Radeon(index) => format!("radeon-session:{index}"),
+        GpuIndex::Intel(index) => format!("intel-session:{index}"),
     }
 }
 
@@ -157,12 +164,14 @@ fn disambiguate_ids(devices: &mut [GpuInfo]) {
 pub(crate) enum Device {
     Nvidia(nvml::Device),
     Radeon(adlx::Device),
+    Intel(Box<intel::Sampler>),
 }
 
 #[derive(Default)]
 pub(crate) struct Inventory {
     nvml: Option<Rc<Nvml>>,
     adlx: Option<Rc<Adlx>>,
+    intel: Option<Vec<intel::Adapter>>,
     native: Vec<native::Adapter>,
     devices: Vec<GpuInfo>,
 }
@@ -183,6 +192,7 @@ impl Inventory {
                 let index = match vendor {
                     Vendor::Nvidia => GpuIndex::Nvidia(i as u32),
                     Vendor::Radeon => GpuIndex::Radeon(i as u32),
+                    Vendor::Intel => GpuIndex::Intel(i as u32),
                 };
                 inventory.devices.push(GpuInfo::new(
                     index,
@@ -251,6 +261,19 @@ impl Inventory {
                 }
                 self.adlx = Some(adlx);
             }
+            Vendor::Intel if self.intel.is_none() => {
+                let adapters = intel::adapters()?;
+                for (i, adapter) in adapters.iter().enumerate() {
+                    let mut info = GpuInfo::new(
+                        GpuIndex::Intel(i as u32),
+                        adapter.name.clone(),
+                        adapter.bus.as_ref().map(|bus| format!("pci:{bus}")),
+                    );
+                    self.bind_native(&mut info, |a| a.bus.is_some() && a.bus == adapter.bus);
+                    devices.push(info);
+                }
+                self.intel = Some(adapters);
+            }
             _ => return Ok(()),
         }
         if devices.is_empty() && self.devices.iter().any(|d| d.index.vendor() == vendor) {
@@ -258,6 +281,7 @@ impl Inventory {
             match vendor {
                 Vendor::Nvidia => self.nvml = None,
                 Vendor::Radeon => self.adlx = None,
+                Vendor::Intel => self.intel = None,
             }
             return Err("o driver não retornou nenhuma GPU acessível".into());
         }
@@ -277,8 +301,7 @@ impl Inventory {
         disambiguate_ids(&mut devices);
         self.devices.retain(|d| d.index.vendor() != vendor);
         self.devices.extend(devices);
-        self.devices
-            .sort_by_key(|d| matches!(d.index, GpuIndex::Radeon(_)));
+        self.devices.sort_by_key(|d| d.index.vendor() as u8);
         Ok(())
     }
 
@@ -302,6 +325,9 @@ impl Inventory {
         if !active.iter().any(|i| i.vendor() == Vendor::Radeon) {
             self.adlx = None;
         }
+        if !active.iter().any(|i| i.vendor() == Vendor::Intel) {
+            self.intel = None;
+        }
     }
 
     pub(crate) fn open(&self, index: GpuIndex) -> Result<Device, String> {
@@ -321,6 +347,14 @@ impl Inventory {
                 let device = self.adlx.as_ref().ok_or("ADLX inativa")?.device(index)?;
                 info.verify_identity(device.persistent_id())?;
                 Ok(Device::Radeon(device))
+            }
+            GpuIndex::Intel(index) => {
+                let adapter = self
+                    .intel
+                    .as_ref()
+                    .and_then(|list| list.get(index as usize))
+                    .ok_or("adaptador Intel indisponível")?;
+                Ok(Device::Intel(Box::new(adapter.open()?)))
             }
         }
     }

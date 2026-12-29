@@ -289,6 +289,31 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_download_removes_only_its_partial_file_and_allows_retry() {
+        let (manifest, key) = fixture();
+        let release = verify_manifest(serde_json::to_vec(&manifest).unwrap(), &key).unwrap();
+        let dir = std::env::temp_dir().join(format!("argos-interrupted-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join(INSTALLER_NAME);
+        struct Reset;
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let result = write_new(&target, |file| {
+            verify_installer(&release, INSTALLER[..4].chain(Reset), file)
+        });
+        assert!(result.is_err());
+        assert!(!target.exists() && !dir.join(MANIFEST_NAME).exists());
+        write_new(&target, |file| verify_installer(&release, INSTALLER, file)).unwrap();
+        assert!(write_new(&target, |_| panic!("must preserve the completed file")).is_err());
+        assert_eq!(fs::read(&target).unwrap(), INSTALLER);
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn bounds_the_manifest_and_declared_installer_size() {
         let oversized = vec![0; MAX_MANIFEST_SIZE as usize + 1];
         assert!(read_manifest(oversized.as_slice()).is_err());

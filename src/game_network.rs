@@ -15,7 +15,7 @@ use crate::frames::{ProcessTarget, process_name};
 
 use self::icmp::IcmpRtt;
 use self::tcp::TcpRtt;
-use crate::kernel_trace::{Event, Trace};
+use crate::kernel_trace::{Event, Trace, TraceError, counter};
 
 pub(crate) fn transfer(event: &Event<'_>) -> Option<(u32, u32)> {
     let (packet, bytes) = etw::network_event(event)?;
@@ -46,10 +46,30 @@ struct FeedState {
     request: Request,
     latest: Option<Observation>,
     stopped: bool,
+    trace_state: Option<&'static str>,
+}
+
+impl FeedState {
+    fn publish(&mut self, next: Observation) -> bool {
+        // A slow ETW call can consume an entire polling interval. Keep the
+        // actual attempt and its timestamp until read, not the cached repeat.
+        if next.discovery_error.is_some_and(|e| !e.attempted)
+            && self
+                .latest
+                .as_ref()
+                .and_then(|o| o.discovery_error)
+                .is_some_and(|e| e.attempted)
+        {
+            return false;
+        }
+        self.latest = Some(next);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Request {
+    enabled: bool,
     pid: Option<u32>,
     generation: u64,
 }
@@ -61,9 +81,17 @@ pub struct Observation {
     pub quality: [Option<f64>; 2],
     pub detail: String,
     pub(crate) requires_admin: bool,
+    pub(crate) cooldown: Duration,
+    // Separate structured, local errors from the UI label, which may contain an IP.
+    pub(crate) discovery_error: Option<DiscoveryError>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiscoveryError {
+    pub(crate) trace: TraceError,
+    pub(crate) attempted: bool,
+}
+
 enum Failure {
     PermissionDenied(&'static str),
     Other(String),
@@ -87,6 +115,7 @@ impl fmt::Display for Failure {
 #[derive(Clone, Copy)]
 pub enum Rtt {
     Timeout,
+    Backoff,
     Pending,
     Unavailable,
     Milliseconds(f64),
@@ -101,6 +130,13 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn method(self) -> &'static str {
+        match self.transport {
+            Transport::Tcp => "TCP",
+            Transport::Udp => "ICMP",
+        }
+    }
+
     pub fn remote_ip(self) -> IpAddr {
         self.remote.ip().to_canonical()
     }
@@ -167,6 +203,10 @@ impl Feed {
             consumer: thread::current(),
             state: Mutex::new(FeedState {
                 interval,
+                request: Request {
+                    enabled: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             changed: Condvar::new(),
@@ -214,18 +254,30 @@ impl Monitor {
         self.feed.changed.notify_one();
     }
 
-    pub fn set_pid(&self, pid: Option<u32>) {
+    pub fn set_target(&self, enabled: bool, pid: Option<u32>) {
+        let pid = if enabled { pid } else { None };
         let mut state = self.feed.state.lock().expect("alvo da latência");
-        if state.request.pid != pid {
+        if state.request.pid != pid || state.request.enabled != enabled {
+            state.request.enabled = enabled;
             state.request.pid = pid;
             state.request.generation = state.request.generation.wrapping_add(1);
             state.latest = None;
+            state.trace_state = None;
             self.feed.changed.notify_one();
         }
     }
 
     pub fn try_recv(&self) -> Option<Observation> {
         self.feed.state.lock().ok()?.latest.take()
+    }
+
+    pub fn log_state(&self) -> &'static str {
+        self.feed
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.trace_state)
+            .unwrap_or("sem sessão confirmada")
     }
 }
 
@@ -264,8 +316,22 @@ fn collect(feed: &Feed) {
         if state.stopped || state.request != request {
             continue;
         }
+        state.trace_state = if worker.trace.is_some() {
+            Some(if request.pid.is_none() {
+                "sessão preparada sem alvo"
+            } else if matches!(observation.rtt, Rtt::Backoff) || !observation.cooldown.is_zero() {
+                "sessão ativa · pausa ICMP anterior ao log"
+            } else {
+                "sessão ativa"
+            })
+        } else if worker.retry_at > Instant::now() {
+            Some("espera anterior ao log")
+        } else {
+            None
+        };
         let new_source = observation.target.map(|target| (request, target));
-        if source != new_source {
+        let changed = source != new_source;
+        if changed {
             source = new_source;
             quality = Quality::default();
         }
@@ -275,17 +341,47 @@ fn collect(feed: &Feed) {
                 .target
                 .is_some_and(|t| t.transport == Transport::Udp),
         );
+        if matches!(observation.rtt, Rtt::Timeout) && observation.quality[1].is_none() {
+            observation
+                .detail
+                .push_str(" ICMP na janela. Perda da partida desconhecida.");
+        }
+        if !observation.cooldown.is_zero() {
+            observation
+                .detail
+                .push_str(&format!(" · pausa de {} s", observation.cooldown.as_secs()));
+        }
+        if let Some(target) = observation.target
+            && matches!(observation.rtt, Rtt::Milliseconds(_) | Rtt::Timeout)
+        {
+            let level = confidence(target.method(), quality.replies, quality.missing, 1);
+            if quality.replies == 0 {
+                observation.detail.push_str(" · sem medição de latência");
+            } else {
+                observation.detail.push_str(" · confiança ");
+                observation.detail.push_str(level);
+                observation.detail.push_str(" no trecho");
+            }
+        }
         let discovering = observation.target.is_none() && matches!(observation.rtt, Rtt::Pending);
-        state.latest = Some(observation);
-        feed.consumer.unpark();
+        // A scheduled pause is not a measurement. Keep discovering new
+        // destinations without overwriting an unread timeout or waking the UI.
+        if request.pid.is_some()
+            && (changed || !matches!(observation.rtt, Rtt::Backoff))
+            && state.publish(observation)
+        {
+            feed.consumer.unpark();
+        }
         let same_request = |state: &FeedState| !state.stopped && state.request == request;
-        state = if request.pid.is_none() {
+        state = if request.pid.is_none() && (!request.enabled || worker.trace.is_some()) {
             feed.changed
                 .wait_while(state, |s| same_request(s))
                 .expect("alvo da latência")
         } else {
             wait_for_next(&feed.changed, state, started, |s| {
-                same_request(s).then_some(if discovering {
+                same_request(s).then_some(if request.pid.is_none() {
+                    TRACE_RETRY
+                } else if discovering {
                     s.interval.min(DISCOVERY_INTERVAL)
                 } else {
                     s.interval
@@ -300,7 +396,7 @@ struct Worker {
     discovery: Arc<Mutex<Discovery>>,
     trace: Option<Trace>,
     retry_at: Instant,
-    trace_error: Failure,
+    trace_error: Option<TraceError>,
     measurement: Option<(Target, Measurement)>,
     request: Request,
     process: Option<io::Result<ProcessTarget>>,
@@ -314,7 +410,7 @@ impl Worker {
             discovery: Arc::new(Mutex::new(Discovery::default())),
             trace: None,
             retry_at: started,
-            trace_error: Failure::Other(String::new()),
+            trace_error: None,
             measurement: None,
             request: Request::default(),
             process: None,
@@ -338,6 +434,10 @@ impl Worker {
             discovery.set_pid(request.pid);
             discovery.profile = profile;
         }
+        if !request.enabled {
+            self.clear();
+            return observation(None, Rtt::Pending, "Ping desativado");
+        }
         let unavailable = match &self.process {
             None => Some((Rtt::Pending, "Aguardando um aplicativo.".to_owned())),
             Some(Err(error)) => Some((
@@ -351,14 +451,21 @@ impl Worker {
             Some(Ok(_)) => None,
         };
         if let Some((rtt, detail)) = unavailable {
-            self.clear();
+            self.measurement = None;
+            self.discovery
+                .lock()
+                .expect("descoberta de rede")
+                .set_pid(None);
+            // A gap between applications is not a disable request. Ignore
+            // packets while idle and keep the logger and its retry deadline.
+            let _ = self.ensure_trace(now, None);
             return observation(None, rtt, detail);
         }
 
         let current = self.measurement.as_ref().map(|(target, _)| *target);
         let capture = self.ensure_trace(now, current);
         let tick = self.started.elapsed().as_secs();
-        let (target, saw_traffic) = {
+        let (target, saw_traffic, cooling) = {
             let mut discovery = self.discovery.lock().expect("descoberta de rede");
             discovery.expire(tick, current);
             let target = if capture.is_ok() {
@@ -366,9 +473,11 @@ impl Worker {
             } else {
                 discovery.retained_target(current)
             };
-            (target, !discovery.candidates.is_empty())
+            let cooling = target.is_some_and(|t| discovery.probes.waiting(t, now));
+            (target, !discovery.candidates.is_empty(), cooling)
         };
-        if let Err(error) = capture {
+        if let Err(discovery_error) = capture {
+            let error = etw::trace_failure(discovery_error.trace);
             if target.is_none() {
                 self.measurement = None;
             }
@@ -379,6 +488,7 @@ impl Worker {
             };
             return Observation {
                 requires_admin: error.requires_admin(),
+                discovery_error: Some(discovery_error),
                 ..observation(target, Rtt::Unavailable, detail)
             };
         }
@@ -392,13 +502,23 @@ impl Worker {
             return observation(None, Rtt::Pending, detail);
         };
         if current != Some(target) {
-            report_target(target);
+            if !cooling {
+                report_target(target);
+            }
             self.measurement = Some((target, Measurement::new(target)));
+        }
+        if cooling {
+            let detail = if current != Some(target) {
+                format!("{} · sonda ICMP em pausa", target.label())
+            } else {
+                String::new()
+            };
+            return observation(Some(target), Rtt::Backoff, detail);
         }
         let (_, measurement) = self.measurement.as_mut().expect("destino selecionado");
         let (source, result) = measurement.sample();
         let prefix = format!("{} · {source}", target.label());
-        match result {
+        let mut reading = match result {
             Ok(Some(rtt_ms)) => observation(Some(target), Rtt::Milliseconds(rtt_ms), prefix),
             Ok(None) if target.transport == Transport::Udp => observation(
                 Some(target),
@@ -418,10 +538,32 @@ impl Worker {
                     format!("{prefix} · {error}"),
                 )
             },
+        };
+        if target.transport == Transport::Udp {
+            reading.cooldown = self
+                .discovery
+                .lock()
+                .expect("descoberta de rede")
+                .probes
+                .observe(target, reading.rtt, reading.timestamp);
+        }
+        reading
+    }
+
+    fn trace_failed(&mut self, now: Instant, trace: TraceError) -> DiscoveryError {
+        self.retry_at = now + TRACE_RETRY;
+        self.trace_error = Some(trace);
+        DiscoveryError {
+            trace,
+            attempted: true,
         }
     }
 
-    fn ensure_trace(&mut self, now: Instant, current: Option<Target>) -> Result<(), Failure> {
+    fn ensure_trace(
+        &mut self,
+        now: Instant,
+        current: Option<Target>,
+    ) -> Result<(), DiscoveryError> {
         if let Some(trace) = &self.trace {
             if trace.is_running() {
                 if trace.take_loss() {
@@ -429,47 +571,51 @@ impl Worker {
                         .lock()
                         .expect("descoberta de rede")
                         .reset_scores(current);
-                    return Err(Failure::Other(
-                        "Captura de rede incompleta. Redetectando o destino.".to_owned(),
-                    ));
+                    return Err(DiscoveryError {
+                        trace: TraceError {
+                            stage: "eventos de rede perdidos",
+                            code: None,
+                        },
+                        attempted: true,
+                    });
                 }
                 return Ok(());
             }
-            self.trace = None;
+            let error = self.trace.take().expect("sessão encerrada").stopped();
             self.discovery
                 .lock()
                 .expect("descoberta de rede")
                 .reset_scores(current);
-            self.trace_error = Failure::Other(
-                "A captura de rede foi interrompida. Tentando reconectar.".to_owned(),
-            );
-            self.retry_at = now + TRACE_RETRY;
+            return Err(self.trace_failed(now, error));
         }
-        if now < self.retry_at {
-            return Err(self.trace_error.clone());
+        if now < self.retry_at
+            && let Some(trace) = self.trace_error
+        {
+            return Err(DiscoveryError {
+                trace,
+                attempted: false,
+            });
         }
 
         let discovery = Arc::clone(&self.discovery);
         let started = self.started;
-        match etw::start(move |packet| {
+        match etw::start(move |timestamp, packet| {
             if let Ok(mut discovery) = discovery.try_lock() {
-                discovery.record(started.elapsed().as_secs(), packet);
+                discovery.record_event(timestamp, started.elapsed().as_secs(), packet);
             }
         }) {
             Ok(trace) => {
                 self.trace = Some(trace);
+                self.trace_error = None;
                 Ok(())
             }
-            Err(error) => {
-                self.retry_at = now + TRACE_RETRY;
-                self.trace_error.clone_from(&error);
-                Err(error)
-            }
+            Err(error) => Err(self.trace_failed(now, error)),
         }
     }
 
     fn clear(&mut self) {
         self.trace = None;
+        self.trace_error = None;
         self.measurement = None;
         let mut discovery = self.discovery.lock().expect("descoberta de rede");
         discovery.set_pid(None);
@@ -485,17 +631,54 @@ fn observation(target: Option<Target>, rtt: Rtt, detail: impl Into<String>) -> O
         quality: [None; 2],
         detail: detail.into(),
         requires_admin: false,
+        cooldown: Duration::ZERO,
+        discovery_error: None,
     }
+}
+
+// Describes the observations for one destination, never its role in the game.
+pub(crate) fn confidence(method: &str, replies: u64, missing: u64, segments: u64) -> &'static str {
+    let coverage = replies as f64 / (replies as f64 + missing as f64).max(1.);
+    if replies == 0 {
+        "sem medição"
+    } else if !matches!(method, "ICMP" | "TCP") || segments == 0 {
+        "indeterminada"
+    } else if replies < 10 || coverage < 0.8 {
+        "baixa"
+    } else if method == "ICMP" && replies >= 30 && coverage >= 0.95 && segments == 1 {
+        "alta"
+    } else {
+        "moderada"
+    }
+}
+
+#[test]
+fn confidence_distinguishes_coverage_method_and_continuity() {
+    assert_eq!(confidence("ICMP", 0, 74, 3), "sem medição");
+    assert_eq!(confidence("ICMP", 136, 64, 1), "baixa");
+    assert_eq!(confidence("ICMP", 9, 0, 1), "baixa");
+    assert_eq!(confidence("ICMP", 40, 10, 1), "moderada");
+    assert_eq!(confidence("ICMP", 100, 0, 2), "moderada");
+    assert_eq!(confidence("TCP", 50, 0, 1), "moderada");
+    assert_eq!(confidence("ICMP", 38, 2, 1), "alta");
+    assert_eq!(confidence("?", 50, 0, 1), "indeterminada");
 }
 
 // Compute before the latest-sample mailbox, so a slow UI cannot hide a timeout.
 #[derive(Default)]
 struct Quality {
     attempts: std::collections::VecDeque<Option<f64>>,
+    replies: u64,
+    missing: u64,
 }
 
 impl Quality {
     fn record(&mut self, rtt: Rtt, icmp: bool) -> [Option<f64>; 2] {
+        match rtt {
+            Rtt::Milliseconds(ms) if ms.is_finite() && ms >= 0. => self.replies += 1,
+            Rtt::Backoff => (),
+            _ => self.missing += 1,
+        }
         let sample = match rtt {
             Rtt::Milliseconds(ms) if ms.is_finite() && ms >= 0.0 => Some(ms),
             Rtt::Timeout if icmp => None,
@@ -521,9 +704,23 @@ impl Quality {
         }
         [
             (changes > 0 && sample.is_some()).then(|| total / f64::from(changes)),
-            icmp.then(|| 100.0 * f64::from(lost) / self.attempts.len() as f64),
+            // A silent host gives us no baseline for measuring ICMP loss.
+            (icmp && (lost as usize) < self.attempts.len())
+                .then(|| 100.0 * f64::from(lost) / self.attempts.len() as f64),
         ]
     }
+}
+
+#[test]
+fn silent_destination_is_unknown_until_it_answers_again() {
+    let mut q = Quality::default();
+    assert_eq!(q.record(Rtt::Timeout, true), [None, None]);
+    assert_eq!(q.record(Rtt::Milliseconds(6.), true)[1], Some(50.));
+    for _ in 0..30 {
+        q.record(Rtt::Timeout, true);
+    }
+    assert_eq!(q.record(Rtt::Timeout, true), [None, None]);
+    assert_eq!(q.record(Rtt::Milliseconds(7.), true)[1], Some(2900. / 30.));
 }
 
 #[test]
@@ -571,17 +768,74 @@ impl Measurement {
     }
 }
 
+// Independent of the short traffic window. Hopping between relays must
+// not rearm a silent host. Keys include the process and source interface.
+#[derive(Default)]
+struct ProbeSchedule(HashMap<Target, (u8, Instant)>);
+
+impl ProbeSchedule {
+    fn delay(misses: u8) -> Duration {
+        Duration::from_secs(match misses {
+            0..=4 => 0,
+            5..=8 => 2 << (misses - 5),
+            _ => 30,
+        })
+    }
+
+    fn waiting(&self, target: Target, now: Instant) -> bool {
+        self.0
+            .get(&target)
+            .is_some_and(|&(n, last)| now.saturating_duration_since(last) < Self::delay(n))
+    }
+
+    fn silent(&self, target: Target) -> bool {
+        self.0.get(&target).is_some_and(|&(n, _)| n >= 5)
+    }
+
+    fn observe(&mut self, target: Target, rtt: Rtt, now: Instant) -> Duration {
+        match rtt {
+            Rtt::Milliseconds(_) => {
+                self.0.remove(&target);
+            }
+            Rtt::Timeout => {
+                if self.0.len() >= MAX_CANDIDATES
+                    && !self.0.contains_key(&target)
+                    && let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, (_, at))| *at)
+                {
+                    self.0.remove(&oldest);
+                }
+                let state = self.0.entry(target).or_insert((0, now));
+                *state = (state.0.saturating_add(1), now);
+                return Self::delay(state.0);
+            }
+            _ => (),
+        }
+        Duration::ZERO
+    }
+}
+
 #[derive(Default)]
 struct Discovery {
     pid: Option<u32>,
+    since: i64,
     profile: GameProfile,
     candidates: HashMap<Target, Candidate>,
+    probes: ProbeSchedule,
 }
 
 impl Discovery {
     fn set_pid(&mut self, pid: Option<u32>) {
         self.pid = pid;
+        self.since = counter();
         self.candidates.clear();
+        self.probes.0.clear();
+    }
+
+    fn record_event(&mut self, timestamp: i64, tick: u64, packet: Packet) {
+        // A delayed batch may still match the PID after A → B → A.
+        if timestamp >= self.since {
+            self.record(tick, packet);
+        }
     }
 
     fn record(&mut self, tick: u64, packet: Packet) {
@@ -625,6 +879,10 @@ impl Discovery {
     }
 
     fn expire(&mut self, tick: u64, current: Option<Target>) {
+        let now = Instant::now();
+        self.probes
+            .0
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(90));
         self.candidates.retain(|target, candidate| {
             let lifetime = if Some(*target) == current {
                 TARGET_IDLE_SECONDS
@@ -654,7 +912,16 @@ impl Discovery {
 
     fn select(&self, tick: u64, current: Option<Target>) -> Option<Target> {
         let current = self.retained_target(current);
-        let score = |target: Target, candidate: &Candidate| candidate.score(tick, target.transport);
+        let score = |target: Target, candidate: &Candidate| {
+            let mut score = candidate.score(tick, target.transport)?;
+            // Use response history only between comparable UDP streams.
+            // It must never promote a less active stream or a TCP side channel.
+            if score.udp && self.probes.silent(target) {
+                score.balanced_packets = score.balanced_packets.div_ceil(2);
+                score.usable = false;
+            }
+            Some(score)
+        };
         let Some((best, best_score)) = self
             .candidates
             .iter()
@@ -698,6 +965,7 @@ struct Score {
     active: u8,
     udp: bool,
     balanced_packets: u32,
+    usable: bool,
     preferred_port: bool,
 }
 
@@ -707,7 +975,10 @@ impl Score {
         let current_rank = (current.confirmed, current.active, current.udp);
         rank > current_rank
             || (rank == current_rank
-                && (self.balanced_packets >= current.balanced_packets * 2 + 6
+                && ((self.usable
+                    && !current.usable
+                    && self.balanced_packets >= current.balanced_packets)
+                    || self.balanced_packets >= current.balanced_packets * 2 + 6
                     || (self.preferred_port
                         && !current.preferred_port
                         && self.balanced_packets == current.balanced_packets)))
@@ -761,6 +1032,7 @@ impl Candidate {
             udp,
             preferred_port,
             balanced_packets,
+            usable: true,
         })
     }
 }
@@ -798,6 +1070,68 @@ mod tests {
             discovery.record(tick, packet_to(host, port, transport, false));
             discovery.record(tick, packet_to(host, port, transport, true));
         }
+    }
+
+    #[test]
+    fn icmp_backoff_follows_the_destination_and_only_counts_timeouts() {
+        let mut d = Discovery::default();
+        d.set_pid(Some(1));
+        for tick in 0..2 {
+            exchange(&mut d, tick, 4950, Transport::Udp);
+        }
+        let target = d.select(1, None).unwrap();
+        let mut at = Instant::now();
+        let mut quality = Quality::default();
+        for seconds in [0, 0, 0, 0, 2, 4, 8, 16, 30, 30] {
+            let delay = d.probes.observe(target, Rtt::Timeout, at);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            assert_eq!(quality.record(Rtt::Timeout, true), [None; 2]);
+            for rtt in [Rtt::Backoff, Rtt::Pending, Rtt::Unavailable] {
+                d.probes.observe(target, rtt, at);
+                assert_eq!(quality.record(rtt, true), [None; 2]);
+            }
+            if seconds != 0 {
+                assert!(
+                    d.probes
+                        .waiting(target, at + delay - Duration::from_millis(1))
+                );
+            }
+            at += delay;
+            assert!(!d.probes.waiting(target, at));
+        }
+        assert_eq!(quality.attempts.len(), 10);
+        d.expire(22, None);
+        assert!(d.candidates.is_empty() && d.probes.silent(target));
+        d.probes.observe(target, Rtt::Milliseconds(14.), at);
+        assert!(!d.probes.silent(target));
+        assert_eq!(d.probes.observe(target, Rtt::Timeout, at), Duration::ZERO);
+        d.set_pid(Some(2));
+        assert!(d.probes.0.is_empty());
+    }
+
+    #[test]
+    fn comparable_udp_stream_can_replace_a_silent_one_but_tcp_cannot() {
+        let mut d = Discovery::default();
+        d.set_pid(Some(1));
+        for tick in 0..3 {
+            exchange(&mut d, tick, 4950, Transport::Udp);
+            exchange_with(&mut d, tick, 4, 443, Transport::Tcp);
+        }
+        let current = d.select(2, None).unwrap();
+        assert_eq!(current.transport, Transport::Udp);
+        for _ in 0..5 {
+            d.probes.observe(current, Rtt::Timeout, Instant::now());
+        }
+        assert_eq!(d.select(2, Some(current)), Some(current));
+        for tick in 0..2 {
+            exchange_with(&mut d, tick, 3, 4955, Transport::Udp);
+        }
+        assert_eq!(d.select(2, Some(current)), Some(current));
+        exchange_with(&mut d, 2, 3, 4955, Transport::Udp);
+        let other = d.select(2, Some(current)).unwrap();
+        assert_eq!(other.remote_ip(), IpAddr::from([192, 0, 2, 3]));
+        assert!(!d.probes.waiting(other, Instant::now()));
+        assert!(d.probes.waiting(current, Instant::now()));
     }
 
     #[test]
@@ -973,12 +1307,91 @@ mod tests {
     }
 
     #[test]
+    fn cached_state_cannot_overwrite_an_unread_discovery_attempt() {
+        let refusal = |attempted| Observation {
+            discovery_error: Some(DiscoveryError {
+                trace: TraceError {
+                    stage: "StartTraceW",
+                    code: Some(5),
+                },
+                attempted,
+            }),
+            ..observation(None, Rtt::Unavailable, "ETW")
+        };
+        let mut state = FeedState::default();
+        let first = refusal(true);
+        let time = first.timestamp;
+        assert!(state.publish(first));
+        assert!(!state.publish(refusal(false)));
+        let event = state.latest.take().unwrap();
+        assert_eq!(event.timestamp, time);
+        assert!(event.discovery_error.unwrap().attempted);
+        assert!(state.publish(refusal(false)));
+        assert!(state.publish(refusal(true)));
+        assert!(state.publish(observation(None, Rtt::Pending, "Aguardando tráfego")));
+        assert!(state.latest.unwrap().discovery_error.is_none());
+    }
+
+    #[test]
+    fn idle_discovery_retains_a_denial_until_disable_without_making_probes() {
+        let mut worker = Worker::new();
+        let t = Instant::now();
+        let error = worker.trace_failed(
+            t,
+            TraceError {
+                stage: "StartTraceW",
+                code: Some(5),
+            },
+        );
+        assert!(error.attempted);
+        let idle = Request {
+            enabled: true,
+            ..Request::default()
+        };
+        let pending = worker.sample(t, idle, |_| unreachable!());
+        assert!(matches!(pending.rtt, Rtt::Pending));
+        assert_eq!(worker.retry_at, t + TRACE_RETRY);
+        let app = Request {
+            pid: Some(std::process::id()),
+            ..idle
+        };
+        let reading = worker.sample(t + Duration::from_secs(1), app, |_| unreachable!());
+        assert!(reading.requires_admin);
+        assert!(matches!(reading.rtt, Rtt::Unavailable));
+        assert!(reading.target.is_none() && reading.cooldown.is_zero());
+        let repeated = reading.discovery_error.unwrap();
+        assert_eq!(repeated.trace.to_string(), "StartTraceW · Win32 5");
+        assert!(!repeated.attempted);
+        worker.sample(t, idle, |_| unreachable!());
+        assert!(worker.trace_error.is_some());
+        worker.sample(t, Request::default(), |_| unreachable!());
+        assert!(worker.trace_error.is_none());
+        assert!(worker.discovery.lock().unwrap().pid.is_none());
+    }
+
+    #[test]
+    fn discovery_discards_delayed_packets_from_before_reselecting_a_pid() {
+        let mut d = Discovery::default();
+        d.set_pid(Some(1));
+        d.set_pid(None);
+        d.set_pid(Some(1));
+        for inbound in [true, false, true, false] {
+            d.record_event(d.since - 1, 1, packet(27015, Transport::Udp, inbound));
+        }
+        assert!(d.candidates.is_empty());
+        for inbound in [true, false, true, false] {
+            d.record_event(d.since, 1, packet(27015, Transport::Udp, inbound));
+        }
+        assert!(d.select(1, None).is_some());
+    }
+
+    #[test]
     fn reselecting_a_pid_invalidates_its_old_observations() {
         let monitor = Monitor {
             feed: Arc::new(Feed::new(Duration::from_secs(1))),
             worker: None,
         };
-        monitor.set_pid(Some(1));
+        monitor.set_target(true, Some(1));
         let old_request = {
             let mut state = monitor.feed.state.lock().unwrap();
             state.latest = Some(observation(None, Rtt::Pending, "amostra anterior"));
@@ -991,11 +1404,18 @@ mod tests {
             assert!(state.request == old_request);
             assert!(state.latest.is_some());
         }
-        monitor.set_pid(Some(2));
-        monitor.set_pid(Some(1));
+        monitor.set_target(true, Some(2));
+        monitor.set_target(true, Some(1));
         let new_request = monitor.feed.state.lock().unwrap().request;
         assert_eq!(old_request.pid, new_request.pid);
         assert_ne!(old_request.generation, new_request.generation);
         assert!(monitor.try_recv().is_none());
+        monitor.set_target(true, None);
+        let idle = monitor.feed.state.lock().unwrap().request;
+        assert!(idle.enabled);
+        monitor.set_target(false, None);
+        let off = monitor.feed.state.lock().unwrap().request;
+        assert!(!off.enabled);
+        assert_ne!(idle.generation, off.generation);
     }
 }

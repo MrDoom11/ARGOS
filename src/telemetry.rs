@@ -29,6 +29,18 @@ impl Cadence {
         self.deadline = at + self.interval;
     }
 
+    // Ordinary polling is start-to-start. The timestamp is still the end of
+    // the real measurement. Never replay missed ticks after a stall or resume.
+    pub(crate) fn complete_poll(&mut self, started: Instant, finished: Instant) {
+        self.last_completion = Some(finished);
+        let next = started + self.interval;
+        self.deadline = if next <= finished {
+            finished + self.interval
+        } else {
+            next
+        };
+    }
+
     pub(crate) fn last_completion(&self) -> Option<Instant> {
         self.last_completion
     }
@@ -216,6 +228,28 @@ impl<T> History<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_accounts_for_driver_time_but_skips_overruns_and_sleep() {
+        let t = Instant::now();
+        let period = Duration::from_millis(200);
+        let cost = Duration::from_millis(67);
+        let mut c = Cadence::new(t, period);
+        for n in 0..1000 {
+            let start = t + period * n;
+            assert_eq!(c.deadline(), start);
+            c.complete_poll(start, start + cost);
+            assert_eq!(c.last_completion(), Some(start + cost));
+        }
+        let late = t + Duration::from_secs(3600);
+        c.complete_poll(late, late + cost);
+        assert_eq!(c.deadline(), late + period);
+        c.complete_poll(late + period, late + period * 2);
+        assert_eq!(c.deadline(), late + period * 3);
+        let resumed = late + Duration::from_secs(7200);
+        c.complete_poll(late + period * 3, resumed);
+        assert_eq!(c.deadline(), resumed + period);
+    }
 
     #[test]
     fn delayed_collection_waits_a_full_interval_before_the_next() {

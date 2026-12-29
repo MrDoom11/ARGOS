@@ -9,6 +9,7 @@ use crate::system;
 pub(crate) fn run(options: Options) -> Result<(), String> {
     println!("ARGOS {} — sonda de telemetria", env!("CARGO_PKG_VERSION"));
     system::report();
+    crate::power::report();
 
     let mut inventory = Inventory::default();
     let mut available = false;
@@ -19,6 +20,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         let (title, api) = match vendor {
             Vendor::Nvidia => ("NVIDIA NVML", "NVML"),
             Vendor::Radeon => ("AMD ADLX", "ADLX"),
+            Vendor::Intel => ("Intel / Windows", "DXGI"),
         };
         println!("\n{title}");
         if let Err(error) = inventory.activate(vendor) {
@@ -38,7 +40,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
                 .iter()
                 .filter(|d| d.index.vendor() == vendor)
                 .count();
-            println!("  GPUs enumeradas pela ADLX: {count}");
+            println!("  GPUs enumeradas pela {api}: {count}");
         }
     }
 
@@ -50,7 +52,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     };
     if devices.is_empty() {
         if !available {
-            return Err("não foi possível consultar GPUs pela NVML ou pela ADLX".into());
+            return Err("não foi possível consultar as GPUs disponíveis".into());
         }
         println!("  Nenhuma GPU compatível encontrada.");
         return Ok(());
@@ -61,6 +63,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         match info.index {
             GpuIndex::Nvidia(index) => println!("\nGPU NVIDIA {index}"),
             GpuIndex::Radeon(index) => println!("\nGPU Radeon {index}"),
+            GpuIndex::Intel(index) => println!("\nGPU Intel {index} · {}", info.name),
         }
         match inventory.open(info.index) {
             Ok(gpu::Device::Nvidia(device)) => {
@@ -71,6 +74,32 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
             Ok(gpu::Device::Radeon(device)) => {
                 opened = true;
                 report_radeon(&device);
+            }
+            Ok(gpu::Device::Intel(mut sampler)) => {
+                opened = true;
+                if let Some(code) = sampler.counter_error() {
+                    println!("  Contadores de uso e memória indisponíveis (PDH 0x{code:08X})");
+                } else {
+                    // PDH utilization is a rate between two samples.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                let s = sampler.read(true, true, true, true);
+                for (name, unit, value) in [
+                    ("Atividade", "%", s.activity),
+                    ("Temperatura", "°C", s.temperature),
+                    ("Memória dedicada usada", "MiB", s.dedicated),
+                    ("Memória dedicada total", "MiB", s.total),
+                    ("RAM compartilhada", "MiB", s.shared),
+                    ("Clock gráfico", "MHz", s.graphics_mhz),
+                    ("Clock da memória", "MHz", s.memory_mhz),
+                    ("Codificação", "%", s.video[0]),
+                    ("Decodificação", "%", s.video[1]),
+                    ("Motor de vídeo", "%", s.video[2]),
+                ] {
+                    if let Some(v) = value {
+                        println!("  {name}: {v:.2} {unit}");
+                    }
+                }
             }
             Err(error) => println!("  Acesso indisponível ({error})"),
         }

@@ -1,6 +1,6 @@
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmSetWindowAttribute,
@@ -267,6 +267,31 @@ fn size_notice(hwnd: HWND) {
     }
 }
 
+pub(super) fn apply_caption(hwnd: HWND, theme: Theme, background: COLORREF) {
+    let colors = theme.menu_colors();
+    let dark = i32::from(theme == Theme::Dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of_val(&dark) as u32,
+        );
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, background),
+            (DWMWA_TEXT_COLOR, colors.text),
+            (DWMWA_BORDER_COLOR, colors.border),
+        ] {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (&raw const color).cast(),
+                size_of_val(&color) as u32,
+            );
+        }
+    }
+}
+
 pub(super) struct DialogStyle {
     colors: MenuColors,
     theme: Theme,
@@ -290,26 +315,8 @@ impl DialogStyle {
     }
 
     pub(super) fn apply(&self, hwnd: HWND, default_button: i32, buttons: &[i32]) {
-        let dark = i32::from(self.theme == Theme::Dark);
+        apply_caption(hwnd, self.theme, self.colors.background);
         unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                (&raw const dark).cast(),
-                size_of_val(&dark) as u32,
-            );
-            for (attribute, color) in [
-                (DWMWA_CAPTION_COLOR, self.colors.background),
-                (DWMWA_TEXT_COLOR, self.colors.text),
-                (DWMWA_BORDER_COLOR, self.colors.border),
-            ] {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    attribute as u32,
-                    (&raw const color).cast(),
-                    size_of_val(&color) as u32,
-                );
-            }
             for &id in buttons {
                 SetWindowSubclass(GetDlgItem(hwnd, id), Some(button_proc), BUTTON_SUBCLASS, 0);
             }

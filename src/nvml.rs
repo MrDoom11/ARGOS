@@ -57,6 +57,15 @@ pub struct Utilization {
     pub memory: u32,
 }
 
+// nvmlTemperature_v1_t uses a signed int for the result and a versioned input.
+#[repr(C)]
+struct TemperatureV1 {
+    version: u32,
+    sensor: u32,
+    temperature: i32,
+}
+const _: () = assert!(size_of::<TemperatureV1>() == 12);
+
 pub struct MediaUtilization {
     pub percent: u32,
     pub sampling_period_us: u32,
@@ -320,7 +329,7 @@ pub struct Nvml {
     driver_model: Symbol<DevicePair>,
     memory: Symbol<DeviceValue<Memory>>,
     utilization: Symbol<DeviceValue<Utilization>>,
-    temperature: Symbol<DeviceSelectorValue>,
+    temperature: Symbol<DeviceValue<TemperatureV1>>,
     power: Symbol<DeviceValue<u32>>,
     power_constraints: Symbol<DevicePair>,
     clock: Symbol<DeviceSelectorValue>,
@@ -393,7 +402,7 @@ impl Nvml {
                 driver_model,
                 memory: library.symbol(c"nvmlDeviceGetMemoryInfo"),
                 utilization: library.symbol(c"nvmlDeviceGetUtilizationRates"),
-                temperature: library.symbol(c"nvmlDeviceGetTemperature"),
+                temperature: library.symbol(c"nvmlDeviceGetTemperatureV"),
                 power: library.symbol(c"nvmlDeviceGetPowerUsage"),
                 power_constraints: library.symbol(c"nvmlDeviceGetPowerManagementLimitConstraints"),
                 clock: library.symbol(c"nvmlDeviceGetClockInfo"),
@@ -544,8 +553,16 @@ impl Device {
         Ok(value)
     }
 
-    pub fn temperature(&self) -> Result<u32, Error> {
-        self.selector_value(self.nvml.temperature, TEMPERATURE_GPU)
+    pub fn temperature(&self) -> Result<i32, Error> {
+        let reading = self.value(
+            self.nvml.temperature,
+            TemperatureV1 {
+                version: (1 << 24) | size_of::<TemperatureV1>() as u32,
+                sensor: TEMPERATURE_GPU,
+                temperature: 0,
+            },
+        )?;
+        Ok(reading.temperature)
     }
 
     pub fn power_milliwatts(&self) -> Result<u32, Error> {

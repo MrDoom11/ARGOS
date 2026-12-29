@@ -252,6 +252,14 @@ impl Engine {
     }
 }
 
+pub(crate) fn video_channel(kind: &str) -> Option<usize> {
+    match Engine::parse(kind)? {
+        Engine::Encode => Some(0),
+        Engine::Decode => Some(1),
+        Engine::Codec => Some(2),
+    }
+}
+
 struct Instance {
     process: u32,
     node: u16,

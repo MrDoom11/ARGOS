@@ -11,10 +11,13 @@ use super::dialog::{DIALOG_USER, DialogStyle, Template};
 const INSTRUCTIONS: i32 = 100;
 const SUBCLASS: usize = 1;
 
-pub(super) fn choose(owner: HWND, theme: Theme) -> Option<DropdownHotkey> {
+pub(super) fn choose(owner: HWND, theme: Theme, title: &str) -> Option<DropdownHotkey> {
     let style = DialogStyle::new(theme);
-    let result =
-        template(style.is_some()).show(owner, Some(dialog_proc), (&raw const style) as LPARAM);
+    let result = template(style.is_some(), title).show(
+        owner,
+        Some(dialog_proc),
+        (&raw const style) as LPARAM,
+    );
     let encoded = u32::try_from(result).ok()?;
     DropdownHotkey::new(encoded >> 16, encoded & 0xffff)
 }
@@ -162,8 +165,8 @@ unsafe extern "system" fn capture_proc(
     }
 }
 
-fn template(themed: bool) -> Template {
-    let mut template = Template::new("Atalho global do dropdown", [239, 57]);
+fn template(themed: bool, title: &str) -> Template {
+    let mut template = Template::new(title, [239, 57]);
     template.add_control(
         0x0082, // STATIC
         INSTRUCTIONS as u16,

@@ -300,7 +300,7 @@ mod tests {
         let mut snapshot = test_snapshot();
         for (id, (name, unit)) in APP_INDICES.zip([
             ("RAM por app", " MiB"),
-            ("VRAM por app", " MiB"),
+            ("VRAM atribuída por app", " MiB"),
             ("CPU por app", "%"),
             ("GPU por app", "%"),
             ("Disco por app", " MiB/s"),

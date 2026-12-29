@@ -292,6 +292,120 @@ impl Drop for VolumeSampler {
     }
 }
 
+/// Resolve the physical device(s) behind each local drive. Do not collect serial
+/// numbers, volume GUIDs or user-defined labels in the inventory.
+pub(crate) fn log_disks() -> Vec<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
+    use windows_sys::Win32::System::Ioctl::{DISK_EXTENT, VOLUME_DISK_EXTENTS};
+    let _mode = CriticalErrorMode::suppress();
+    let drives = unsafe { GetLogicalDrives() };
+    let mut disks = std::collections::BTreeMap::new();
+    let mut unknown = Vec::new();
+    for i in 0..26 {
+        if drives & (1 << i) == 0 {
+            continue;
+        }
+        let letter = format!("{}:", char::from(b'A' + i));
+        let drive: Vec<_> = format!("{letter}\\").encode_utf16().chain([0]).collect();
+        if !matches!(
+            unsafe { GetDriveTypeW(drive.as_ptr()) },
+            DRIVE_FIXED | DRIVE_REMOVABLE
+        ) {
+            continue;
+        }
+        let path: Vec<_> = format!(r"\\.\{letter}").encode_utf16().chain([0]).collect();
+        let mut buf = [0u64; 512];
+        let mut bytes = 0;
+        let start = std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents);
+        let count = if let Some(h) = open_volume(&path)
+            && unsafe {
+                DeviceIoControl(
+                    h.as_raw_handle(),
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    null(),
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    size_of_val(&buf) as u32,
+                    &mut bytes,
+                    null_mut(),
+                )
+            } != 0
+            && bytes as usize >= start
+        {
+            let count = buf[0] as u32 as usize;
+            if count <= (bytes as usize - start) / size_of::<DISK_EXTENT>() {
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if count == 0 {
+            unknown.push((letter, "dispositivo físico indisponível".to_string()));
+            continue;
+        }
+        for index in 0..count {
+            // DiskNumber is the first DWORD of each DISK_EXTENT.
+            let offset = start + index * size_of::<DISK_EXTENT>();
+            let disk = unsafe {
+                buf.as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<u32>()
+                    .read_unaligned()
+            };
+            let volumes = disks.entry(disk).or_insert_with(Vec::new);
+            if !volumes.contains(&letter) {
+                volumes.push(letter.clone());
+            }
+        }
+    }
+    for (disk, volumes) in disks {
+        let model = drive_model(&format!(r"\\.\PhysicalDrive{disk}"))
+            .or_else(|| drive_model(&format!(r"\\.\{}", volumes[0])))
+            .unwrap_or_else(|| "modelo indisponível".into());
+        unknown.push((volumes.join(", "), format!("PhysicalDrive{disk} · {model}")));
+    }
+    unknown
+}
+
+fn drive_model(device: &str) -> Option<String> {
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR as Descriptor,
+        STORAGE_PROPERTY_QUERY,
+    };
+    let path: Vec<_> = device.encode_utf16().chain([0]).collect();
+    let handle = open_volume(&path)?;
+    let query = STORAGE_PROPERTY_QUERY::default();
+    let mut buf = [0u8; 4096];
+    let mut bytes = 0;
+    if unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut bytes,
+            null_mut(),
+        )
+    } == 0
+    {
+        return None;
+    }
+    let data = buf.get(..bytes as usize)?;
+    let offset = std::mem::offset_of!(Descriptor, ProductIdOffset);
+    let model = u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize;
+    if model < std::mem::offset_of!(Descriptor, RawDeviceProperties) {
+        return None;
+    }
+    let s = data.get(model..)?.split(|b| *b == 0).next()?;
+    let name = String::from_utf8_lossy(s).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 fn open_volume(device_path: &[u16]) -> Option<OwnedHandle> {
     let handle = unsafe {
         CreateFileW(

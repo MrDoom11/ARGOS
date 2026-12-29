@@ -1,0 +1,7 @@
+• Em Logs, defina um atalho global e salve os sensores e o consumo por aplicativo. O painel avisa ao iniciar e ao terminar de salvar.
+
+• Em Logs → Analisar logs, explore a linha do tempo e compare até seis mostradores em dois eixos. Exporte a série principal em CSV ou gere um resumo para IA. Revise os dados antes de compartilhar.
+
+• Em Sensores, acompanhe GPUs Intel, bateria e carregador. As leituras dependem do equipamento e do driver. A temperatura NVIDIA requer a API atual da NVML.
+
+• O ARGOS verifica atualizações a cada hora. A busca manual mostra o resultado na mesma aba.
