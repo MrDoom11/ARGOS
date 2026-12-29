@@ -43,6 +43,7 @@ pub(super) enum Icon {
     Settings = 0xe713,
     Sampling = 0xe9d2,
     History = 0xe81c,
+    Folder = 0xe8b7,
     Cpu = 0xe950,
     Memory = 0xe7c7,
     Keyboard = 0xe765,

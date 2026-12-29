@@ -49,6 +49,7 @@ use crate::watch::{
 };
 
 mod activation;
+mod analyzer;
 mod appearance;
 mod autostart;
 mod board;
@@ -66,8 +67,10 @@ mod menu_style;
 mod ping_targets;
 mod presets;
 mod quick;
+mod record;
 mod rename;
 mod scrollbar;
+mod skin;
 mod startup;
 mod surface;
 mod tray;
@@ -119,6 +122,7 @@ const UPDATE_CHECK_DETAILS: usize = 346;
 const EDIT_PING_TARGETS: usize = 347;
 const RUN_AS_ADMIN: usize = 348;
 const UPDATE_NOTICE_DURATION: Duration = Duration::from_secs(8);
+const LOG_NOTICE_DURATION: Duration = Duration::from_secs(3);
 const DROPDOWN_TOGGLE: usize = 350;
 const DROPDOWN_PREVIEW: usize = 351;
 const DROPDOWN_PIN: usize = 352;
@@ -130,6 +134,13 @@ const DROPDOWN_ACTIVATION: usize = 356;
 const THEME_DARK: usize = 380;
 const THEME_LIGHT: usize = 381;
 const FPS_CEILING_EDIT: usize = 382;
+const LOG_TOGGLE: usize = 383;
+const LOG_HOTKEY: usize = 384;
+const LOG_CLEAR_HOTKEY: usize = 385;
+const LOG_FOLDER: usize = 386;
+const LOG_ERROR: usize = 387;
+const LOG_ANALYZE: usize = 388;
+const LOG_SETTINGS: usize = 389;
 const CHART_ADMIN_NOTICE: &str = "Abra o ARGOS como administrador";
 const DROPDOWN_ALIGNMENTS: [(u8, &str); 5] = [
     (0, "Esquerda"),
@@ -215,17 +226,13 @@ pub(crate) fn run(
         },
         |index| vec![Selection::Index(index)],
     );
-    let monitor = Monitor::start(
-        selections,
-        refresh_ms,
-        board.cpu_metrics(),
-        board.gpu_history_mask(),
-    )?;
+    let monitor = Monitor::idle(selections, refresh_ms, board.cpu_metrics());
     monitor.set_diagnostics(|id| board.contains(id));
     monitor.set_game_latency_enabled(board.game_enabled());
     monitor.set_custom_ping_targets(board.active_ping_targets());
     monitor.set_network_interface(board.network_interface, board.network_enabled());
     monitor.set_storage_selection(board.storage_selection());
+    let monitor = monitor.start_configured(board.gpu_history_mask())?;
     let _dpi_context = DpiContext(unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     });
@@ -273,6 +280,7 @@ pub(crate) fn run(
         return Err(window_error("criar a janela"));
     }
     let hwnd_guard = OwnedWindow(hwnd);
+    state.borrow_mut().log.restore(hwnd);
     let elevated = state.borrow().elevated;
     if elevated {
         // Keep the reveal-only action available to the normal launcher.
@@ -318,7 +326,7 @@ pub(crate) fn run(
         show_normal(hwnd);
     }
     panel_instance.ready();
-    let _ = state.borrow_mut().updater.check(false);
+    let _ = state.borrow_mut().updater.check(false, Instant::now());
     if let Some(notice) = startup_notice {
         let theme = state.borrow().board.appearance.theme;
         notice.show(hwnd, theme);
@@ -334,6 +342,9 @@ pub(crate) fn run(
             -1 => return Err(window_error("processar mensagens da janela")),
             0 => break,
             _ => {}
+        }
+        if analyzer::keyboard(&message) {
+            continue;
         }
         if message.message == WM_KEYDOWN
             && unsafe { GetAncestor(message.hwnd, GA_ROOT) } == hwnd
@@ -521,19 +532,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_TIMER if wp == TIMER => {
                 if let Ok(mut app) = state.try_borrow_mut() {
-                    if let Some(result) = app.updater.poll() {
-                        app.update_notice = Some(UpdateNotice::new(result));
-                    }
-                    let drawable = IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0;
-                    let can_show = drawable
-                        && IsWindowEnabled(hwnd) != 0
-                        && app.open_menu.is_none()
-                        && GetCapture().is_null();
                     let now = Instant::now();
-                    let notice_changed = app
-                        .update_notice
-                        .as_mut()
-                        .is_some_and(|notice| notice.tick(now, can_show));
+                    let drawable = IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0;
+                    if app.log.finished() {
+                        app.stop_log();
+                        invalidate(hwnd);
+                    }
+                    app.poll_updates(now, drawable);
+                    let can_show = drawable && app.can_show_notice(hwnd);
+                    let notice_changed = app.tick_notices(now, can_show);
                     if !drawable {
                         app.snapshot = None;
                         app.monitor.discard_idle_snapshot(now);
@@ -574,7 +581,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 0
             }
             WM_HOTKEY => {
-                dropdown_mode::hotkey_message(hwnd, state, wp, lp);
+                if wp == record::HOTKEY as WPARAM {
+                    if IsWindowEnabled(hwnd) != 0
+                        && state.try_borrow().is_ok_and(|app| app.log.matches(lp))
+                    {
+                        record::toggle(hwnd, state);
+                    }
+                } else {
+                    dropdown_mode::hotkey_message(hwnd, state, wp, lp);
+                }
                 0
             }
             WM_SYSCOMMAND if dropdown_active(state) => match wp as u32 & 0xfff0 {
@@ -747,6 +762,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 KillTimer(hwnd, TIMER);
                 KillTimer(hwnd, dropdown_mode::TIMER);
                 KillTimer(hwnd, TRAY_RETRY_TIMER);
+                analyzer::close();
+                state.borrow_mut().log.unbind(hwnd);
                 let tray = state.borrow_mut().tray.take();
                 drop(tray);
                 dropdown_mode::unbind(hwnd, state);
@@ -1315,6 +1332,7 @@ fn options_menu(
             menu.group_icon("Sensores", Icon::Sensors, |items| {
                 app.sensor_menu(items, processes)
             });
+            menu.group_icon("Logs", Icon::History, |items| app.log.menu(items));
             menu.group_icon("Painel", Icon::Grid, |items| {
                 app.panel_settings_menu(hwnd, items, displays)
             });
@@ -1386,6 +1404,13 @@ fn apply_option(
     match choice {
         UNDO | REDO => history::step(hwnd, state, choice),
         RECOVER_LAYOUT => history::recover_layout(hwnd, state),
+        LOG_TOGGLE => record::toggle(hwnd, state),
+        LOG_HOTKEY => record::choose(hwnd, state),
+        LOG_CLEAR_HOTKEY => state.borrow_mut().log.clear(hwnd),
+        LOG_FOLDER => record::open_folder(hwnd, state),
+        LOG_ANALYZE => record::analyze(hwnd, state),
+        LOG_SETTINGS => record::configure(hwnd, state),
+        LOG_ERROR => record::details(hwnd, state),
         ABOUT_RELEASES | ABOUT_GUIDE | ABOUT_TWITCH => open_about_link(hwnd, state, choice),
         START_WITH_WINDOWS => toggle_autostart(hwnd, state),
         RUN_AS_ADMIN => toggle_elevation_preference(hwnd, state),
@@ -1530,7 +1555,7 @@ fn apply_option(
             if let Ok(mut app) = state.try_borrow_mut() {
                 app.update_notice = app
                     .updater
-                    .check(true)
+                    .check(true, Instant::now())
                     .err()
                     .map(|error| UpdateNotice::new(CheckNotice::Failed(error)));
             }
@@ -1768,7 +1793,7 @@ fn change_dropdown(state: &RefCell<Window>, change: impl FnOnce(&mut board::Drop
 fn choose_dropdown_hotkey(hwnd: HWND, state: &RefCell<Window>) {
     dropdown_mode::unbind(hwnd, state);
     let theme = state.borrow().board.appearance.theme;
-    let chosen = hotkey::choose(hwnd, theme);
+    let chosen = hotkey::choose(hwnd, theme, "Atalho global do dropdown");
     if let Some(key) = chosen
         && dropdown_mode::bind(hwnd, state, key)
     {
@@ -1805,7 +1830,7 @@ fn about_url(choice: usize) -> Option<&'static str> {
 
 fn open_about_link(hwnd: HWND, state: &RefCell<Window>, choice: usize) {
     let Some(url) = about_url(choice) else { return };
-    let result = crate::desktop_child::open_link(url, |link| open_in_browser(hwnd, link));
+    let result = crate::desktop_child::open_link(url, |link| open_target(hwnd, link.as_ref()));
     if let Err(error) = result {
         show_notice(
             hwnd,
@@ -1818,14 +1843,14 @@ fn open_about_link(hwnd: HWND, state: &RefCell<Window>, choice: usize) {
     }
 }
 
-fn open_in_browser(hwnd: HWND, url: &str) -> io::Result<()> {
-    let url = wide(url);
+fn open_target(hwnd: HWND, target: &std::ffi::OsStr) -> io::Result<()> {
+    let target: Vec<_> = target.encode_wide().chain([0]).collect();
     let mut execute = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         hwnd,
         lpVerb: w!("open"),
-        lpFile: url.as_ptr(),
+        lpFile: target.as_ptr(),
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
@@ -1933,6 +1958,7 @@ fn launch_elevated(
         let _ = match gpu {
             GpuIndex::Nvidia(index) => write!(parameters, " --gpu {index}"),
             GpuIndex::Radeon(index) => write!(parameters, " --gpu amd:{index}"),
+            GpuIndex::Intel(index) => write!(parameters, " --gpu intel:{index}"),
         };
     }
     let parameters = wide(&parameters);
@@ -2112,6 +2138,7 @@ fn set_grid_edit(hwnd: HWND, state: &RefCell<Window>, enabled: bool) -> bool {
 }
 
 fn sync_appearance(hwnd: HWND, state: &RefCell<Window>) {
+    analyzer::sync_theme(state.borrow().board.appearance.theme);
     let translucent = state.borrow().board.appearance.translucent();
     if translucent && state.borrow().input_strip.is_none() {
         let strip = input_strip::Strip::new(hwnd);
@@ -2145,37 +2172,55 @@ fn sync_appearance(hwnd: HWND, state: &RefCell<Window>) {
 enum NoticeVisibility {
     Pending,
     Showing(Instant),
+    Paused(Duration),
     Seen,
 }
 
-struct UpdateNotice {
-    result: CheckNotice,
+struct PanelNotice<T> {
+    result: T,
     visibility: NoticeVisibility,
 }
 
-impl UpdateNotice {
-    fn new(result: CheckNotice) -> Self {
+impl<T> PanelNotice<T> {
+    fn new(result: T) -> Self {
         Self {
             result,
             visibility: NoticeVisibility::Pending,
         }
     }
 
-    fn tick(&mut self, now: Instant, can_show: bool) -> bool {
+    fn visible(&self) -> bool {
+        matches!(self.visibility, NoticeVisibility::Showing(_))
+    }
+
+    fn tick(&mut self, now: Instant, can_show: bool, duration: Duration) -> bool {
         self.visibility = match self.visibility {
-            NoticeVisibility::Pending if can_show => {
-                NoticeVisibility::Showing(now + UPDATE_NOTICE_DURATION)
-            }
+            NoticeVisibility::Pending if can_show => NoticeVisibility::Showing(now + duration),
+            NoticeVisibility::Paused(left) if can_show => NoticeVisibility::Showing(now + left),
             NoticeVisibility::Showing(until) if now >= until => NoticeVisibility::Seen,
             _ => return false,
         };
         true
     }
 
+    fn pause(&mut self, now: Instant) {
+        if let NoticeVisibility::Showing(until) = self.visibility {
+            self.visibility = if now < until {
+                NoticeVisibility::Paused(until - now)
+            } else {
+                NoticeVisibility::Seen
+            };
+        }
+    }
+}
+
+type UpdateNotice = PanelNotice<CheckNotice>;
+
+impl UpdateNotice {
     fn text(&self) -> std::borrow::Cow<'static, str> {
         match &self.result {
             CheckNotice::Ready(version) => {
-                format!("ARGOS {version} pronto. Abra Atualizações no menu.").into()
+                format!("ARGOS {version} disponível em Preferências → Atualizações.").into()
             }
             CheckNotice::Current => "O ARGOS está atualizado.".into(),
             CheckNotice::Failed(_) => {
@@ -2234,12 +2279,14 @@ impl FrameUpdates {
 
 struct Window {
     monitor: Monitor,
+    log: record::Runtime,
     updater: Updater,
     elevated: bool,
     elevated_child: Option<OwnedHandle>,
     source: Source,
     gpu_override: Option<GpuIndex>,
     update_notice: Option<UpdateNotice>,
+    log_notice: Option<PanelNotice<&'static str>>,
     snapshot: Option<Arc<Snapshot>>,
     frame_updates: FrameUpdates,
     board: Board,
@@ -2280,6 +2327,8 @@ impl Window {
             source,
             gpu_override: None,
             update_notice: None,
+            log_notice: None,
+            log: record::Runtime::default(),
             snapshot: None,
             frame_updates: FrameUpdates::default(),
             board,
@@ -2336,6 +2385,50 @@ impl Window {
 
     fn has_tray(&self) -> bool {
         self.tray.as_ref().is_some_and(tray::Tray::available)
+    }
+
+    fn can_show_notice(&self, hwnd: HWND) -> bool {
+        self.open_menu.is_none() && unsafe { IsWindowEnabled(hwnd) != 0 && GetCapture().is_null() }
+    }
+
+    // The same non-interactive panel area serves both notices. A recording change
+    // has priority, without consuming the remaining display time of an update.
+    fn tick_notices(&mut self, now: Instant, can_show: bool) -> bool {
+        let mut changed = false;
+        if let Some(log) = &mut self.log_notice {
+            changed = log.tick(now, can_show, LOG_NOTICE_DURATION);
+            if log.visible() {
+                if let Some(update) = &mut self.update_notice {
+                    update.pause(now);
+                }
+                return changed;
+            }
+            if matches!(log.visibility, NoticeVisibility::Seen) {
+                self.log_notice = None;
+            }
+        }
+        if let Some(update) = &mut self.update_notice {
+            changed |= update.tick(now, can_show, UPDATE_NOTICE_DURATION);
+        }
+        changed
+    }
+
+    fn poll_updates(&mut self, now: Instant, drawable: bool) {
+        if self.updater.automatic_check_due(now) {
+            self.update_notice = None;
+            let _ = self.updater.check(false, now);
+        }
+        if let Some(result) = self.updater.poll() {
+            let notice = UpdateNotice::new(result);
+            if !drawable
+                && matches!(notice.result, CheckNotice::Ready(_))
+                && let Some(tray) = &self.tray
+            {
+                tray.notify_update(&notice.text());
+            }
+            // Keep the panel notice pending even if Windows suppresses the tray notification.
+            self.update_notice = Some(notice);
+        }
     }
 
     fn sync_history_window(&mut self, now: Instant) {
@@ -2977,6 +3070,11 @@ impl Window {
             self.sensor_items(items, crate::watch::APP_INDICES)
         });
         self.sensor_items(menu, [WHEA_INDEX]);
+        menu.group_icon("Bateria e carregamento", Icon::Power, |items| {
+            self.sensor_items(items, crate::watch::BATTERY_INDICES);
+            items.separator();
+            self.sensor_items(items, crate::watch::CHARGER_INDICES);
+        });
         menu.separator();
 
         menu.item(RESET_SENSORS, "Restaurar seleção inicial", false);
@@ -3694,14 +3792,34 @@ impl Window {
                 }
             }
         }
-        if let Some(notice) = &self.update_notice
-            && matches!(notice.visibility, NoticeVisibility::Showing(_))
+        if self.log.active() {
+            let edge = scale(3, self.dpi);
+            let bar = area(
+                bounds.left,
+                bounds.top,
+                bounds.left + edge * 5,
+                bounds.top + edge,
+            );
+            let brush = unsafe { CreateSolidBrush(SERIES[7]) };
+            if !brush.is_null() {
+                unsafe {
+                    FillRect(dc, &bar, brush);
+                    DeleteObject(brush);
+                }
+            }
+        }
+        if let Some(log) = &self.log_notice
+            && log.visible()
         {
-            self.paint_update_notice(dc, bounds, &notice.text());
+            self.paint_panel_notice(dc, bounds, log.result);
+        } else if let Some(update) = &self.update_notice
+            && update.visible()
+        {
+            self.paint_panel_notice(dc, bounds, &update.text());
         }
     }
 
-    fn paint_update_notice(&self, dc: HDC, bounds: RECT, message: &str) {
+    fn paint_panel_notice(&self, dc: HDC, bounds: RECT, message: &str) {
         let colors = self.board.appearance.theme.menu_colors();
         let mut content = self.content_bounds(bounds);
         if self.scroll_limit() > 0 {
@@ -3710,7 +3828,17 @@ impl Window {
         let margin = scale(12, self.dpi);
         let inset_x = margin + (bounds.right - content.right);
         let inset_y = margin + (content.top - bounds.top);
-        let notice_width = (width(bounds) - 2 * inset_x).min(scale(460, self.dpi));
+        // Size the shared notice to its caption. Short log messages should cover
+        // only a small part of the panel, even when it spans multiple monitors.
+        let caption = wide(message);
+        let mut size = SIZE::default();
+        unsafe {
+            let previous = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            GetTextExtentPoint32W(dc, caption.as_ptr(), caption.len() as i32 - 1, &mut size);
+            SelectObject(dc, previous);
+        }
+        let desired = (size.cx + 3 * margin).clamp(scale(174, self.dpi), scale(460, self.dpi));
+        let notice_width = (width(bounds) - 2 * inset_x).min(desired);
         let notice_height = (height(bounds) - 2 * inset_y).min(scale(34, self.dpi));
         if notice_width <= 0 || notice_height <= 0 {
             return;
@@ -4033,6 +4161,7 @@ fn handle_tray_event(hwnd: HWND, state: &RefCell<Window>, wp: WPARAM, lp: LPARAM
 fn show_tray_menu(hwnd: HWND, state: &RefCell<Window>, point: POINT) {
     let Some(menu) = Menu::new() else { return };
     menu.item_icon(TRAY_SHOW, "Mostrar ARGOS", Icon::Restore);
+    state.borrow().log.toggle_item(&menu);
     menu.item_icon(CLOSE_WINDOW, "Fechar ARGOS", Icon::Close);
     let (theme, dpi) = {
         let mut app = state.borrow_mut();
@@ -4051,6 +4180,7 @@ fn show_tray_menu(hwnd: HWND, state: &RefCell<Window>, point: POINT) {
     unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
     match choice {
         TRAY_SHOW => reveal_panel(hwnd, state),
+        LOG_TOGGLE => record::toggle(hwnd, state),
         CLOSE_WINDOW => {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
@@ -4122,6 +4252,21 @@ fn drag_outline(dc: HDC, rect: RECT, thickness: i32, color: COLORREF) {
         unsafe { FrameRect(dc, &border, brush) };
     }
     unsafe { DeleteObject(brush) };
+}
+
+fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ã' | 'â' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'õ' | 'ô' => 'o',
+            'ú' | 'ü' => 'u',
+            'ç' => 'c',
+            _ => c,
+        })
+        .collect()
 }
 
 fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {

@@ -302,9 +302,7 @@ pub(crate) fn memory_usage() -> io::Result<MemoryUsage> {
     })
 }
 
-pub(crate) fn report() {
-    println!("Sistema");
-
+fn os_version() -> Result<OsVersionInfo, i32> {
     let mut version = OsVersionInfo {
         size: size_of::<OsVersionInfo>() as u32,
         major: 0,
@@ -316,12 +314,26 @@ pub(crate) fn report() {
     // SAFETY: a estrutura tem o layout e o tamanho exigidos pela API.
     let status = unsafe { RtlGetVersion(&mut version) };
     if status == 0 {
-        println!(
-            "  Windows NT {}.{} (build {})",
-            version.major, version.minor, version.build
-        );
+        Ok(version)
     } else {
-        println!("  Versão do Windows indisponível (NTSTATUS 0x{status:08X})");
+        Err(status)
+    }
+}
+
+pub(crate) fn windows_build() -> Option<u32> {
+    os_version().ok().map(|v| v.build)
+}
+
+pub(crate) fn report() {
+    println!("Sistema");
+    match os_version() {
+        Ok(version) => {
+            println!(
+                "  Windows NT {}.{} (build {})",
+                version.major, version.minor, version.build
+            );
+        }
+        Err(status) => println!("  Versão do Windows indisponível (NTSTATUS 0x{status:08X})"),
     }
 
     match processor_name() {
@@ -361,7 +373,7 @@ fn read_memory_status() -> io::Result<MemoryStatus> {
     Ok(memory)
 }
 
-fn processor_name() -> io::Result<String> {
+pub(crate) fn processor_name() -> io::Result<String> {
     let sub_key: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0"
         .encode_utf16()
         .collect();

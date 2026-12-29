@@ -35,6 +35,31 @@ struct Popup {
     paused: bool,
 }
 impl Popup {
+    fn next_action(&mut self, page: Page, state: &RefCell<Window>) -> Option<Action> {
+        self.pending.take().or_else(|| {
+            // The owner's timer can start or finish a check while this popup is open.
+            // Rebuild only on a transition, using the normal path that clears stale hit targets.
+            let app = state.borrow();
+            if self.layout.log_status != app.log.status()
+                || page == Page::Logs
+                    // Do not move events while the user is reading older entries
+                    // or replace a pressed button before the mouse is released.
+                    && self.scroll == 0 && self.pressed.is_none()
+                    && self.layout.timeline_revision != app.log.timeline.lock().unwrap().revision
+            {
+                return Some(Action::None);
+            }
+            if !matches!(page, Page::Updates | Page::Settings | Page::Root) {
+                return None;
+            }
+            let status = app.updater.status();
+            let changed = self.layout.update_ready != matches!(status, Status::Ready(..))
+                || page == Page::Updates
+                    && self.layout.checking_updates != matches!(status, Status::Checking);
+            changed.then_some(Action::None)
+        })
+    }
+
     fn hit(&self, point: POINT) -> Option<usize> {
         self.layout.items.iter().position(|it| {
             let r = it.bounds(self.scroll);
@@ -151,8 +176,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dc = wp as HDC;
                 let theme = cell.borrow().theme;
                 SetTextColor(dc, theme.menu_colors().text);
-                SetBkColor(dc, draw::field(theme));
-                SetDCBrushColor(dc, draw::field(theme));
+                SetBkColor(dc, skin::Colors::new(theme).field);
+                SetDCBrushColor(dc, skin::Colors::new(theme).field);
                 return GetStockObject(DC_BRUSH) as LRESULT;
             }
             WM_COMMAND
@@ -303,6 +328,9 @@ fn key(hwnd: HWND, edit: HWND, msg: &MSG, cell: &RefCell<Popup>) -> bool {
 }
 impl Model {
     fn navigate(&mut self, page: Page) {
+        if self.page == Page::Logs && page == self.page {
+            return;
+        }
         if page == Page::Presets {
             self.parent = Page::Grid;
         } else if matches!(page, Page::Confirm(id) if Preset::from_command(id).is_some()) {
@@ -492,6 +520,9 @@ fn modal(action: Action) -> bool {
             | Action::Color(_)
             | Action::Cmd(
                 DROPDOWN_HOTKEY
+                    | LOG_SETTINGS
+                    | LOG_HOTKEY
+                    | LOG_ERROR
                     | EDIT_PING_TARGETS
                     | FPS_CEILING_EDIT
                     | RECOVER_LAYOUT
@@ -513,6 +544,8 @@ fn finish(action: Action) -> bool {
                 | ABOUT_GUIDE
                 | ABOUT_TWITCH
                 | ABOUT_RELEASES
+                | LOG_FOLDER
+                | LOG_ANALYZE
                 | UPDATE_RESTART
                 | EDIT_GRID
                 | DROPDOWN_TOGGLE
@@ -704,7 +737,7 @@ pub(super) fn show(
                 DispatchMessageW(&msg);
             }
         }
-        let pending = cell.borrow_mut().pending.take();
+        let pending = cell.borrow_mut().next_action(model.page, state);
         let Some(action) = pending else { continue };
         if cell.borrow().closed
             || action == Action::Close

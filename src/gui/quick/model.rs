@@ -28,6 +28,7 @@ pub(super) enum Page {
     Colors,
     About,
     Updates,
+    Logs,
     Confirm(usize),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,14 +116,22 @@ pub(super) struct Layout {
     pub items: Vec<Item>,
     pub y: i32,
     pub top: i32,
+    pub checking_updates: bool,
+    pub update_ready: bool,
+    pub log_status: record::Status,
+    pub timeline_revision: u64,
     body: bool,
 }
 impl Layout {
-    fn new() -> Self {
+    fn new(app: &Window) -> Self {
         Self {
             items: Vec::with_capacity(52),
             y: TOP,
             top: TOP,
+            checking_updates: matches!(app.updater.status(), Status::Checking),
+            update_ready: matches!(app.updater.status(), Status::Ready(..)),
+            log_status: app.log.status(),
+            timeline_revision: 0,
             body: false,
         }
     }
@@ -259,16 +268,36 @@ impl Layout {
         .hint("Ctrl+K");
         for (i, (label, icon, page, key)) in [
             ("Sensores", Icon::Sensors, Page::Sensors, "F2"),
+            (
+                "Logs",
+                Icon::History,
+                Page::Logs,
+                match self.log_status {
+                    record::Status::Recording => "Log ativo",
+                    record::Status::Saving => "Finalizando…",
+                    record::Status::Failed => "Erro no log",
+                    record::Status::Off => "",
+                },
+            ),
             ("Grade", Icon::Grid, Page::Grid, "F4"),
             ("Aparência", Icon::Appearance, Page::Look, ""),
             ("Janela", Icon::Monitor, Page::Window, ""),
-            ("Preferências", Icon::Settings, Page::Settings, ""),
+            (
+                "Preferências",
+                Icon::Settings,
+                Page::Settings,
+                if self.update_ready {
+                    "Nova versão"
+                } else {
+                    ""
+                },
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = 96 + 36 * i as i32;
-            self.add(area(12, y, LEFT - 12, y + 34), label, Style::Row, Go(page))
+            let y = 93 + 31 * i as i32;
+            self.add(area(12, y, LEFT - 12, y + 30), label, Style::Row, Go(page))
                 .icon(icon)
                 .checked(
                     model.page == page
@@ -290,7 +319,8 @@ impl Layout {
         })
         .checked(app.editing_grid);
         self.add(area(15, 315, LEFT - 15, 316), "", Style::Divider, None);
-        self.add(area(16, 318, LEFT - 16, 346), "Coleta", Style::Text, None)
+
+        self.add(area(12, 318, LEFT - 12, 346), "Coleta", Style::Text, None)
             .icon(Icon::Sampling)
             .hint(format!("{} Hz", 1000 / app.board.refresh_ms));
         for (idx, &ms) in GUI_INTERVALS_MS.iter().enumerate() {
@@ -402,6 +432,9 @@ fn sensor_icon(app: &Window, id: usize) -> Icon {
             Network => Icon::Network,
         };
     }
+    if crate::watch::BATTERY_INDICES.contains(&id) || crate::watch::CHARGER_INDICES.contains(&id) {
+        return Icon::Power;
+    }
     if app.board.storage_sensor(id).is_some() {
         return Icon::Storage;
     }
@@ -444,6 +477,13 @@ fn row_icon(action: Action) -> Icon {
             DROPDOWN_PIN | ALWAYS_ON_TOP => Pin,
             DROPDOWN_HOTKEY => Keyboard,
             DROPDOWN_CLEAR_HOTKEY => Delete,
+            LOG_HOTKEY => Keyboard,
+            LOG_CLEAR_HOTKEY => Delete,
+            LOG_TOGGLE => Sampling,
+            LOG_FOLDER => Storage,
+            LOG_ANALYZE => History,
+            LOG_SETTINGS => Settings,
+            LOG_ERROR => Error,
             MOVE_WINDOW => Move,
             MINIMIZE_WINDOW => Minimize,
             MAXIMIZE_WINDOW => Maximize,
@@ -474,6 +514,7 @@ fn row_icon(action: Action) -> Icon {
         },
         Action::Go(page) => match page {
             Destination::Root => History,
+            Destination::Logs => History,
             Destination::Grid => Grid,
             Destination::Presets => Layers,
             Destination::Window => Monitor,
@@ -529,6 +570,7 @@ impl Page {
             Self::Colors => "Cores por sensor",
             Self::About => "Ajuda e sobre",
             Self::Updates => "Atualizações",
+            Self::Logs => "Logs",
             Self::Confirm(_) => "Confirmar alteração",
         }
     }
@@ -569,7 +611,7 @@ impl Model {
     }
     pub fn build(&self, app: &Window, owner: HWND) -> Layout {
         use Page::*;
-        let mut ui = Layout::new();
+        let mut ui = Layout::new(app);
         ui.left(app, self, owner);
         if self.page == Root {
             return ui;
@@ -691,6 +733,9 @@ impl Layout {
                 }
                 if matches!(cmd, DROPDOWN_PIN | ALWAYS_ON_TOP) && checked {
                     item.icon(Icon::Pinned);
+                }
+                if cmd == LOG_TOGGLE && app.log.active() {
+                    item.icon(Icon::Stop);
                 }
             }
         });
@@ -928,7 +973,15 @@ impl Model {
                 ui.label("Ranking de até 3 apps por recurso.");
                 ui.label("Disco e rede somam os dois sentidos em 1 s.");
             }
-            _ => ui.commands(app, |m| app.sensor_items(m, [WHEA_INDEX])),
+            _ => {
+                ui.commands(app, |m| app.sensor_items(m, [WHEA_INDEX]));
+                ui.label("Bateria").icon(Icon::Power);
+                ui.label("Carga positiva · descarga negativa · corrente calculada");
+                ui.commands(app, |m| app.sensor_items(m, crate::watch::BATTERY_INDICES));
+                ui.label("Carregador").icon(Icon::Power);
+                ui.label("Tensão, corrente e potência exigem telemetria HID.");
+                ui.commands(app, |m| app.sensor_items(m, crate::watch::CHARGER_INDICES));
+            }
         }
     }
 
@@ -969,6 +1022,15 @@ impl Model {
             ),
             ("Renomear sensores ativos", Action::Filter(0)),
             ("Coleta e histórico", Action::Go(Page::Root)),
+            (
+                "Logs · analisar telemetria, CSV e IA",
+                Action::Go(Page::Logs),
+            ),
+            (
+                "Log · atalho global e configurações",
+                Action::Go(Page::Logs),
+            ),
+            ("Apps · linha do tempo (timeline)", Action::Go(Page::Logs)),
         ] {
             if matches(label) {
                 ui.row(label, action).hint("›");
@@ -1236,20 +1298,6 @@ impl Model {
             .danger();
     }
 }
-fn fold(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'á' | 'à' | 'ã' | 'â' => 'a',
-            'é' | 'ê' => 'e',
-            'í' => 'i',
-            'ó' | 'õ' | 'ô' => 'o',
-            'ú' | 'ü' => 'u',
-            'ç' => 'c',
-            _ => c,
-        })
-        .collect()
-}
 
 impl Model {
     fn settings(&self, app: &Window, ui: &mut Layout, owner: HWND) {
@@ -1345,7 +1393,12 @@ impl Model {
                     ui.label("Configuração disponível só nesta sessão");
                 }
                 ui.rule();
-                ui.nav("Atualizações", Icon::Update, Page::Updates);
+                ui.row("Atualizações", Action::Go(Page::Updates))
+                    .icon(Icon::Update)
+                    .hint(match app.updater.status() {
+                        Status::Ready(version, _) => format!("v{version}   ›"),
+                        _ => "›".into(),
+                    });
                 ui.nav("Ajuda e sobre", Icon::About, Page::About);
                 ui.rule();
                 ui.label("Recuperação").icon(Icon::Restore);
@@ -1358,6 +1411,45 @@ impl Model {
                     .danger();
             }
             Page::Updates => ui.commands(app, |m| app.updates_menu(m)),
+            Page::Logs => {
+                ui.label(if app.log.sensors_only() {
+                    "Apenas sensores · processos desativados"
+                } else {
+                    "Sensores e processos · log.txt"
+                });
+                ui.commands(app, |menu| app.log.menu(menu));
+                ui.rule();
+                ui.label("Linha do tempo · eventos recentes")
+                    .icon(Icon::History);
+                let timeline = app.log.timeline.lock().unwrap();
+                ui.timeline_revision = timeline.revision;
+                if timeline.events.is_empty() {
+                    ui.label(if app.log.sensors_only() {
+                        "Ative os processos em Configurações."
+                    } else if app.log.active() {
+                        "Aguardando abertura ou saída de apps…"
+                    } else if app.log.has_session() {
+                        "Nenhuma abertura ou saída na sessão."
+                    } else {
+                        "Inicie um log para acompanhar os apps."
+                    });
+                } else {
+                    for event in &timeline.events {
+                        let kind = if event.opened { "Abriu" } else { "Fechou" };
+                        ui.label(format!("{}  ·  {}", event.time, kind))
+                            .hint(format!("PID {}", event.pid));
+                        let y = ui.y;
+                        ui.add(
+                            area(X + 3, y, R - 2, y + 24),
+                            &event.name,
+                            Style::Text,
+                            Action::None,
+                        )
+                        .icon(Icon::Application);
+                        ui.y += 28;
+                    }
+                }
+            }
             Page::About => {
                 ui.label(concat!(
                     "ARGOS ",

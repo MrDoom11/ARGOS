@@ -169,10 +169,11 @@ fn collect(state: &Mutex<State>, consumer: &Thread) {
             }
         }
 
-        if !active.is_empty() && Instant::now() >= cadence.deadline() {
+        let started = Instant::now();
+        if !active.is_empty() && started >= cadence.deadline() {
             let values = sampler.sample();
             let at = Instant::now();
-            cadence.complete(at);
+            cadence.complete_poll(started, at);
             let samples = active
                 .iter()
                 .zip(values)

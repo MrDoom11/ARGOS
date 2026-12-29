@@ -1,7 +1,7 @@
-use super::{Applications, Cpu, MIB, Ram};
+use super::{Applications, Cpu, Disk, MIB, Network, Ram};
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -14,11 +14,27 @@ use windows_sys::Win32::System::WindowsProgramming::{
 #[derive(Default)]
 pub(super) struct Sampler {
     buffer: Vec<u64>,
+    oversized_since: Option<Instant>,
     previous: HashMap<u32, (u64, u64)>,
     at: Option<Instant>,
 }
 
 impl Sampler {
+    // The query contains pointers into this allocation. Resize only after
+    // parsing is finished, and leave slack for short bursts of new threads.
+    fn trim_snapshot(&mut self, used: usize, at: Instant) {
+        const SLACK: usize = 128 * 1024;
+        if self.buffer.len() * 8 < used + 3 * SLACK {
+            self.oversized_since = None;
+            return;
+        }
+        let since = *self.oversized_since.get_or_insert(at);
+        if at.saturating_duration_since(since) >= Duration::from_secs(30) {
+            self.buffer.truncate((used + SLACK).div_ceil(8));
+            self.buffer.shrink_to_fit();
+            self.oversized_since = None;
+        }
+    }
     pub(super) fn reset_cpu(&mut self) {
         self.previous.clear();
         self.at = None;
@@ -51,18 +67,25 @@ impl Sampler {
             if grow > 64 * 1024 * 1024 {
                 break;
             }
-            self.buffer.resize(grow.div_ceil(8), 0);
+            self.oversized_since = None;
+            let words = grow.div_ceil(8);
+            self.buffer.reserve_exact(words - self.buffer.len());
+            self.buffer.resize(words, 0);
         }
         None
     }
 
     pub(super) fn read(
         &mut self,
-        at: Instant,
         cpu: bool,
         disk_threads: Option<&HashMap<u32, u64>>,
-    ) -> Option<(Applications, bool)> {
+        recording: bool,
+    ) -> Option<(Applications, bool, Instant)> {
+        // Query the clock around the process snapshot itself. ETW polling and
+        // scheduler delays before this call must not shorten the denominator.
+        let begin = Instant::now();
         let used = self.query()?;
+        let at = begin + begin.elapsed() / 2;
         let elapsed = self
             .at
             .map(|last| at.saturating_duration_since(last).as_secs_f64());
@@ -72,7 +95,10 @@ impl Sampler {
         } else {
             0.0
         };
-        let mut apps = Applications::default();
+        let mut apps = Applications {
+            recording: recording.then(|| HashMap::with_capacity(self.previous.len())),
+            ..Default::default()
+        };
         let mut current = HashMap::with_capacity(self.previous.len());
         // Track only the issuing threads that actually generated I/O this window.
         let mut remaining = disk_threads.map_or(0, HashMap::len);
@@ -111,16 +137,33 @@ impl Sampler {
                 // fields inside winternl.h's Reserved1: private WS, creation, user and kernel time.
                 let field =
                     |n: usize| u64::from_le_bytes(item.Reserved1[n..n + 8].try_into().unwrap());
-                apps.apps[id].usage[Ram as usize] += field(0) as f64 / MIB;
+                let ram = field(0) as f64 / MIB;
+                apps.apps[id].usage[Ram as usize] += ram;
+                let born = field(24);
+                let mut cpu_usage = None;
                 if cpu {
-                    let born = field(24);
                     let ticks = field(32).saturating_add(field(40));
                     current.insert(pid, (born, ticks));
-                    if let Some(delta) =
-                        cpu_delta(self.previous.get(&pid).copied(), born, ticks, capacity)
-                    {
+                    cpu_usage = cpu_delta(self.previous.get(&pid).copied(), born, ticks, capacity);
+                    if let Some(delta) = cpu_usage {
                         apps.apps[id].usage[Cpu as usize] += delta;
                     }
+                }
+                if let Some(rows) = &mut apps.recording {
+                    let mut row = crate::recording::Process {
+                        name: apps.apps[id].name.clone(),
+                        // InheritedFromUniqueProcessId follows UniqueProcessId
+                        // in SYSTEM_PROCESS_INFORMATION.
+                        parent: item.Reserved2 as usize as u32,
+                        born,
+                        ..Default::default()
+                    };
+                    row.usage[Ram as usize] = Some(ram);
+                    row.usage[Cpu as usize] = cpu_usage;
+                    // Valid ETW windows with no matching events mean zero traffic.
+                    row.usage[Disk as usize] = Some(0.0);
+                    row.usage[Network as usize] = Some(0.0);
+                    rows.insert(pid, row);
                 }
                 if let Some(active) = disk_threads.filter(|_| remaining != 0) {
                     let count = item.NumberOfThreads as usize;
@@ -135,7 +178,7 @@ impl Sampler {
                                 .read_unaligned()
                         };
                         let tid = thread.ClientId.UniqueThread as usize as u32;
-                        if active.contains_key(&tid) && apps.threads.insert(tid, id).is_none() {
+                        if active.contains_key(&tid) && apps.threads.insert(tid, pid).is_none() {
                             remaining -= 1;
                             if remaining == 0 {
                                 break;
@@ -151,7 +194,8 @@ impl Sampler {
         }
         self.previous = current;
         self.at = cpu.then_some(at);
-        Some((apps, capacity > 0.0))
+        self.trim_snapshot(used, at);
+        Some((apps, capacity > 0.0, at))
     }
 }
 
@@ -160,7 +204,7 @@ fn cpu_delta(previous: Option<(u64, u64)>, born: u64, ticks: u64, capacity: f64)
     if created != born || capacity <= 0.0 {
         return None;
     }
-    Some(ticks.checked_sub(initial)? as f64 * 100.0 / capacity)
+    Some((ticks.checked_sub(initial)? as f64 * 100.0 / capacity).min(100.0))
 }
 
 #[cfg(test)]
@@ -176,17 +220,66 @@ mod tests {
         assert_eq!(cpu_delta(Some((1, 50)), 2, 100, 100.0), None);
         assert_eq!(cpu_delta(Some((1, 50)), 1, 0, 100.0), None);
         assert_eq!(cpu_delta(None, 1, 100, 100.0), None);
+        assert_eq!(
+            cpu_delta(Some((1, 0)), 1, 1_022_264, 1_000_000.),
+            Some(100.)
+        );
+    }
+
+    #[test]
+    fn snapshot_returns_unused_space_only_after_sustained_headroom() {
+        let mut sampler = Sampler {
+            buffer: vec![0; 128 * 1024],
+            ..Default::default()
+        };
+        let at = Instant::now();
+        sampler.trim_snapshot(256 * 1024, at);
+        sampler.trim_snapshot(900 * 1024, at + Duration::from_secs(29));
+        sampler.trim_snapshot(256 * 1024, at + Duration::from_secs(30));
+        assert_eq!(sampler.buffer.len() * 8, 1024 * 1024);
+        sampler.trim_snapshot(256 * 1024, at + Duration::from_secs(60));
+        assert_eq!(sampler.buffer.len() * 8, 384 * 1024);
     }
 
     #[test]
     fn cpu_reports_a_live_workload_in_the_current_window() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        // Wall time alone may elapse without a single accounted CPU tick
+        // on a busy host. Verify the workload with an independent counter.
+        let ticks = || {
+            let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            assert_ne!(
+                unsafe {
+                    GetThreadTimes(
+                        GetCurrentThread(),
+                        &mut created,
+                        &mut exit,
+                        &mut kernel,
+                        &mut user,
+                    )
+                },
+                0
+            );
+            let time =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            time(kernel) + time(user)
+        };
         let mut sampler = Sampler::default();
+        sampler.read(true, None, false).unwrap();
         let start = Instant::now();
-        sampler.read(start, true, None).unwrap();
-        while start.elapsed() < std::time::Duration::from_millis(125) {
-            std::hint::spin_loop();
+        let baseline = ticks();
+        while ticks() - baseline < 300_000 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "thread received less than 30 ms of CPU time"
+            );
+            for _ in 0..2048 {
+                std::hint::spin_loop();
+            }
         }
-        let (apps, ready) = sampler.read(Instant::now(), true, None).unwrap();
+        let (apps, ready, at) = sampler.read(true, None, false).unwrap();
+        assert_eq!(sampler.at, Some(at));
         let id = apps.pids[&std::process::id()];
         assert!(ready && apps.apps[id].usage[Cpu as usize] > 0.0);
     }
@@ -195,12 +288,12 @@ mod tests {
     fn snapshot_attributes_own_memory_and_threads() {
         let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         let events = HashMap::from([(tid, 1024)]);
-        let (apps, ready) = Sampler::default()
-            .read(Instant::now(), true, Some(&events))
-            .unwrap();
+        let (apps, ready, _) = Sampler::default().read(true, Some(&events), true).unwrap();
         let index = apps.pids[&std::process::id()];
         assert!(!ready);
         assert!(apps.apps[index].usage[Ram as usize] > 0.0);
-        assert_eq!(apps.threads, HashMap::from([(tid, index)]));
+        assert_eq!(apps.threads, HashMap::from([(tid, std::process::id())]));
+        let rows = apps.recording.unwrap();
+        assert!(rows[&std::process::id()].usage[Ram as usize].unwrap() > 0.0);
     }
 }

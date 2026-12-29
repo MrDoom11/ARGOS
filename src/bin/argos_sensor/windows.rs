@@ -609,6 +609,60 @@ mod tests {
     }
 
     #[test]
+    fn requests_only_sample_selected_cpu_metrics_and_keep_protocol_states() {
+        let mut calls = Vec::new();
+        let mut read = |t: bool, p: bool| {
+            calls.push((t, p));
+            [
+                if t { 43_125 } else { UNAVAILABLE },
+                if p { 52_345 } else { UNAVAILABLE },
+            ]
+        };
+        assert!(sample_response(b'X', &mut read).is_none());
+        for (key, values) in [
+            (b'T', vec![43_125_i32]),
+            (b'P', vec![52_345]),
+            (b'B', vec![43_125, 52_345]),
+        ] {
+            let (reply, len) = sample_response(key, &mut read).unwrap();
+            let expected: Vec<_> = values.into_iter().flat_map(i32::to_le_bytes).collect();
+            assert_eq!(reply[..len], expected);
+        }
+        assert_eq!(calls, [(true, false), (false, true), (true, true)]);
+        let (pair, len) = sample_response(b'B', &mut |_, _| [UNAVAILABLE, PENDING]).unwrap();
+        assert_eq!(len, 8);
+        assert_eq!(&pair[..4], &UNAVAILABLE.to_le_bytes());
+        assert_eq!(&pair[4..], &PENDING.to_le_bytes());
+    }
+
+    #[test]
+    fn cpu_service_cache_expires_after_a_pause_and_recovers_without_reusing_stale_data() {
+        let mut cache = None;
+        let start = Instant::now();
+        assert_eq!(
+            cached_sample(&mut cache, start, 125., || Some(Ok(Some(47.125)))),
+            47_125
+        );
+        assert_eq!(
+            cached_sample(&mut cache, start, 125., || panic!(
+                "duplicate hardware request"
+            )),
+            47_125
+        );
+        let resumed = start + Duration::from_secs(600);
+        assert_eq!(
+            cached_sample(&mut cache, resumed, 125., || None),
+            UNAVAILABLE
+        );
+        assert_eq!(
+            cached_sample(&mut cache, resumed + SAMPLE_INTERVAL, 125., || Some(Ok(
+                Some(0.)
+            ))),
+            0
+        );
+    }
+
+    #[test]
     fn pipe_identifies_its_peer_and_preserves_legacy_temperature_requests() {
         let path = format!(r"\\.\pipe\ARGOS.CpuTemperature.Test.{}", std::process::id());
         let name: Vec<u16> = path.encode_utf16().chain([0]).collect();

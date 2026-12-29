@@ -247,6 +247,101 @@ fn view(app: &Window, model: &Model) -> RefCell<Popup> {
 }
 
 #[test]
+fn open_updates_page_refreshes_once_per_transition_without_input() {
+    let state = RefCell::new(sample());
+    let mut model = Model::new(Page::Settings, 0);
+    model.navigate(Page::Updates);
+    let cell = view(&state.borrow(), &model);
+    let (window, _) = popup(null_mut(), &cell).unwrap();
+    let mut refresh = || {
+        let action = cell.borrow_mut().next_action(model.page, &state);
+        assert_eq!(action, Some(Action::None));
+        model.execute(null_mut(), &state, action.unwrap());
+        assert_eq!(model.page, Page::Updates);
+        let mut popup = cell.borrow_mut();
+        popup.layout = model.build(&state.borrow(), null_mut());
+        assert!(popup.next_action(model.page, &state).is_none());
+        assert!(!popup.closed && unsafe { IsWindow(window.0) } != 0);
+    };
+    let text = |label: &str| cell.borrow().layout.items.iter().any(|i| i.text == label);
+    let command = |cmd| {
+        cell.borrow()
+            .layout
+            .items
+            .iter()
+            .any(|i| i.action == Action::Cmd(cmd))
+    };
+    for outcome in [
+        Ok(None),
+        Err("offline".into()),
+        Ok(Some(semver::Version::new(1, 2, 3))),
+    ] {
+        let ready = matches!(outcome, Ok(Some(_)));
+        let failed = outcome.is_err();
+        state
+            .borrow_mut()
+            .updater
+            .complete_check_for_test(true, outcome);
+        refresh();
+        assert!(text("Buscando por atualizações…"));
+        assert!(!command(UPDATE_CHECK));
+        state.borrow_mut().poll_updates(Instant::now(), true);
+        refresh();
+        assert!(!text("Buscando por atualizações…"));
+        assert_eq!(command(UPDATE_CHECK), !ready);
+        assert_eq!(text("O ARGOS está atualizado"), !failed && !ready);
+        assert_eq!(command(UPDATE_CHECK_DETAILS), failed);
+        assert_eq!(text("ARGOS 1.2.3 disponível"), ready);
+        assert_eq!(command(UPDATE_RESTART), ready);
+        assert_eq!(command(UPDATE_SCHEDULE), ready);
+    }
+}
+
+#[test]
+fn background_update_waits_for_the_panel_and_leaves_other_pages_alone() {
+    let state = RefCell::new(sample());
+    let settings = Model::new(Page::Settings, 0);
+    let cell = view(&state.borrow(), &settings);
+    let sensors = view(&state.borrow(), &Model::new(Page::Sensors, 0));
+    let now = Instant::now();
+    let version = semver::Version::new(1, 2, 3);
+    state
+        .borrow_mut()
+        .updater
+        .complete_check_for_test(false, Ok(Some(version)));
+    state.borrow_mut().poll_updates(now, false);
+    let mut app = state.borrow_mut();
+    let notice = app.update_notice.as_mut().unwrap();
+    assert!(!notice.tick(now, false, UPDATE_NOTICE_DURATION));
+    assert!(notice.tick(now + UPDATE_NOTICE_DURATION, true, UPDATE_NOTICE_DURATION));
+    assert!(notice.text().contains("1.2.3"));
+    let layout = settings.build(&app, null_mut());
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.text == "Preferências" && i.hint.contains("Nova versão"))
+    );
+    assert!(
+        layout
+            .items
+            .iter()
+            .any(|i| i.text == "Atualizações" && i.hint.contains("1.2.3"))
+    );
+    drop(app);
+    assert!(
+        sensors
+            .borrow_mut()
+            .next_action(Page::Sensors, &state)
+            .is_none()
+    );
+    assert_eq!(
+        cell.borrow_mut().next_action(Page::Settings, &state),
+        Some(Action::None)
+    );
+}
+
+#[test]
 fn editing_is_reachable_from_root_and_sliders_only_commit_on_release() {
     let app = sample();
     let root = Model::new(Page::Root, 0).build(&app, null_mut());
@@ -490,6 +585,7 @@ fn interactive_rows_and_sensor_tabs_have_icons() {
         Page::Cell,
         Page::Window,
         Page::Settings,
+        Page::Logs,
         Page::Updates,
         Page::About,
         Page::Process,
@@ -557,4 +653,85 @@ fn native_title_drag_moves_both_columns_and_right_click_restores_auto() {
     assert!(!Placement::title(&cell.borrow(), POINT { x: 230, y: 25 }));
     assert!(!Placement::title(&cell.borrow(), POINT { x: 100, y: 74 }));
     assert!(Placement::title(&cell.borrow(), POINT { x: 354, y: 25 }));
+}
+
+#[test]
+fn recording_page_and_timeline_refresh_without_changing_the_grid() {
+    let state = RefCell::new(sample());
+    let board = state.borrow().board.clone();
+    let mut model = Model::new(Page::Settings, 0);
+    let settings = model.build(&state.borrow(), null_mut());
+    assert!(
+        settings
+            .items
+            .iter()
+            .any(|i| !i.body && i.text == "Logs" && i.action == Action::Go(Page::Logs))
+    );
+    model.navigate(Page::Logs);
+    let cell = view(&state.borrow(), &model);
+    for id in [
+        LOG_HOTKEY,
+        LOG_TOGGLE,
+        LOG_FOLDER,
+        LOG_ANALYZE,
+        LOG_SETTINGS,
+    ] {
+        assert!(
+            cell.borrow()
+                .layout
+                .items
+                .iter()
+                .any(|i| i.action == Action::Cmd(id))
+        );
+    }
+    assert!(!state.borrow().log.active());
+    for opened in [true, false] {
+        let app = state.borrow();
+        let mut timeline = app.log.timeline.lock().unwrap();
+        timeline.events.push_front(crate::recording::Event {
+            name: "teste.exe".into(),
+            pid: 1234,
+            opened,
+            time: "20:10:05.000".into(),
+        });
+        timeline.revision += 1;
+    }
+    let mut popup = cell.borrow_mut();
+    popup.scroll = 20;
+    assert_eq!(popup.next_action(model.page, &state), None);
+    popup.scroll = 0;
+    popup.pressed = Some(0);
+    assert_eq!(popup.next_action(model.page, &state), None);
+    popup.pressed = None;
+    assert_eq!(popup.next_action(model.page, &state), Some(Action::None));
+    popup.layout = model.build(&state.borrow(), null_mut());
+    assert_eq!(popup.next_action(model.page, &state), None);
+    for text in ["Abriu", "Fechou", "teste.exe", "PID 1234"] {
+        assert!(
+            popup
+                .layout
+                .items
+                .iter()
+                .any(|i| i.text.contains(text) || i.hint.contains(text))
+        );
+    }
+    model.navigate(Page::Logs);
+    model.back();
+    assert_eq!(model.page, Page::Root);
+    model.navigate(Page::Updates);
+    model.navigate(Page::Logs);
+    model.back();
+    assert_eq!(model.page, Page::Root);
+    model.navigate(Page::Search);
+    for word in ["log", "timeline", "telemetria", "linha do tempo"] {
+        model.filter = word.into();
+        let layout = model.build(&state.borrow(), null_mut());
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|i| i.body && i.action == Action::Go(Page::Logs))
+        );
+    }
+    assert_eq!(state.borrow().board, board);
 }

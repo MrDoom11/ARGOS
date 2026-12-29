@@ -1,56 +1,6 @@
-//! GDI painter. Fonts and the backing bitmap live only until the menu closes.
+//! Menu layout and pictograms. Field colors, typography and controls are shared with the analyzer.
 use super::*;
-use chart::rgb;
-pub(super) struct Fonts {
-    pub normal: HFONT,
-    small: HFONT,
-    title: HFONT,
-    icon: HFONT,
-}
-impl Fonts {
-    pub fn new(dpi: i32) -> Self {
-        let font = |size, weight, name| unsafe {
-            CreateFontW(
-                -px(size, dpi),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                ANTIALIASED_QUALITY as u32,
-                0,
-                name,
-            )
-        };
-        Self {
-            normal: font(14, 400, w!("Segoe UI")),
-            small: font(12, 400, w!("Segoe UI")),
-            title: font(16, 600, w!("Segoe UI")),
-            icon: font(15, 400, w!("Segoe MDL2 Assets")),
-        }
-    }
-}
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        for f in [self.normal, self.small, self.title, self.icon] {
-            unsafe {
-                DeleteObject(f);
-            }
-        }
-    }
-}
-pub(super) fn field(theme: Theme) -> COLORREF {
-    if theme == Theme::Dark {
-        rgb(18, 18, 18)
-    } else {
-        rgb(255, 255, 255)
-    }
-}
+pub(super) use skin::Fonts;
 struct Canvas<'a> {
     dc: HDC,
     p: &'a Popup,
@@ -61,125 +11,40 @@ impl Canvas<'_> {
         area(scale(b.left), scale(b.top), scale(b.right), scale(b.bottom))
     }
     fn fill(&self, b: RECT, color: COLORREF, border: COLORREF, radius: i32) {
-        let r = self.rect(b);
-        unsafe {
-            SetDCBrushColor(self.dc, color);
-            if radius == 0 {
-                FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
-            } else {
-                SetDCPenColor(self.dc, border);
-                let d = px(radius * 2, self.p.dpi);
-                RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
-            }
-        }
+        skin::shape(
+            self.dc,
+            self.rect(b),
+            color,
+            border,
+            px(radius * 2, self.p.dpi),
+        );
     }
     fn label(&self, text: &str, font: HFONT, b: RECT, color: COLORREF, align: u32) {
-        if text.is_empty() {
-            return;
-        }
-        let mut rect = self.rect(b);
-        let mut value = wide(text);
-        unsafe {
-            SelectObject(self.dc, font);
-            SetTextColor(self.dc, color);
-            DrawTextW(
-                self.dc,
-                value.as_mut_ptr(),
-                -1,
-                &mut rect,
-                DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align,
-            );
-        }
+        skin::label(self.dc, self.rect(b), text, font, color, align);
     }
-    // Symbols with no matching pictogram in the Windows 10/11 icon font.
     fn symbol(&self, icon: Icon, b: RECT, color: COLORREF) {
-        let x = (b.left + b.right) / 2 - 8;
-        let y = (b.top + b.bottom) / 2 - 8;
-        let stroke = |l, t, r, b| self.fill(area(x + l, y + t, x + r, y + b), color, color, 0);
-        let frame = |l, t, r, b| {
-            stroke(l, t, r, t + 1);
-            stroke(l, b - 1, r, b);
-            stroke(l, t + 1, l + 1, b - 1);
-            stroke(r - 1, t + 1, r, b - 1);
-        };
-        match icon {
-            Icon::Memory => {
-                frame(0, 3, 16, 12);
-                for i in [2, 6, 10] {
-                    stroke(i, 5, i + 3, 9);
-                }
-                for i in [1, 3, 5, 9, 11, 13] {
-                    stroke(i, 12, i + 1, 14);
-                }
-            }
-            Icon::Gpu => {
-                stroke(0, 1, 3, 2);
-                stroke(1, 2, 2, 14);
-                frame(2, 3, 16, 12);
-                frame(4, 5, 9, 10);
-                stroke(6, 7, 7, 8);
-                stroke(11, 5, 12, 10);
-                stroke(13, 5, 14, 10);
-                stroke(4, 12, 7, 14);
-                stroke(8, 12, 13, 14);
-            }
-            Icon::Monitor => {
-                frame(0, 1, 16, 12);
-                stroke(7, 12, 9, 14);
-                stroke(4, 14, 12, 15);
-            }
-            Icon::Width | Icon::Height => {
-                let line = |l, t, r, b| {
-                    if matches!(icon, Icon::Width) {
-                        stroke(l, t, r, b)
-                    } else {
-                        stroke(t, l, b, r)
-                    }
-                };
-                line(1, 7, 15, 8);
-                for i in 0..4 {
-                    for j in [i + 1, 14 - i] {
-                        line(j, 7 - i, j + 1, 8 - i);
-                        line(j, 7 + i, j + 1, 8 + i);
-                    }
-                }
-            }
-            _ => self.label(
-                &char::from_u32(icon as u32).unwrap_or_default().to_string(),
-                self.p.fonts.icon,
-                b,
-                color,
-                DT_CENTER,
-            ),
-        }
+        skin::symbol(
+            self.dc,
+            self.rect(b),
+            icon,
+            self.p.fonts.icon,
+            color,
+            self.p.dpi as u32,
+        );
     }
     fn item(&self, item: &Item, b: RECT, hot: bool) {
         use Style::*;
-        let theme = self.p.theme;
-        let dark = theme == Theme::Dark;
-        let c = theme.menu_colors();
+        let colors = skin::Colors::new(self.p.theme);
+        let c = colors.menu;
         let accent = c.accent;
-        let muted = if dark {
-            rgb(189, 189, 189)
-        } else {
-            rgb(84, 84, 84)
-        };
-        let line = if dark {
-            rgb(62, 62, 62)
-        } else {
-            rgb(202, 202, 202)
-        };
-        let hover = if dark {
-            rgb(50, 50, 50)
-        } else {
-            rgb(228, 228, 228)
-        };
-        let active = if dark {
-            rgb(75, 75, 75)
-        } else {
-            rgb(197, 197, 197)
-        };
-        let base = field(theme);
+        let skin::Colors {
+            muted,
+            line,
+            hover,
+            active,
+            field: base,
+            ..
+        } = colors;
         let f = &self.p.fonts;
         let mid = (b.top + b.bottom) / 2;
         let mut inner = b;
@@ -239,21 +104,26 @@ impl Canvas<'_> {
             }
             Filled | Matrix | Button | Row | Check | Icon => {
                 if matches!(item.style, Button | Matrix | Filled) || hot || selected {
-                    let fill = if hot && item.danger {
-                        accent
-                    } else if selected {
-                        active
-                    } else if hot {
-                        hover
+                    let (fill, edge) = if matches!(item.style, Button | Filled) && !item.danger {
+                        colors.control(hot, selected)
                     } else {
-                        base
-                    };
-                    let edge = if hot || (selected && item.style == Matrix) {
-                        accent
-                    } else if matches!(item.style, Button | Filled | Matrix) {
-                        line
-                    } else {
-                        fill
+                        let fill = if hot && item.danger {
+                            accent
+                        } else if selected {
+                            active
+                        } else if hot {
+                            hover
+                        } else {
+                            base
+                        };
+                        let edge = if hot || (selected && item.style == Matrix) {
+                            accent
+                        } else if matches!(item.style, Button | Filled | Matrix) {
+                            line
+                        } else {
+                            fill
+                        };
+                        (fill, edge)
                     };
                     self.fill(b, fill, edge, if item.style == Matrix { 4 } else { 6 });
                 }
@@ -333,13 +203,9 @@ impl Canvas<'_> {
     }
     fn scene(&self, width: i32) {
         let p = self.p;
-        let dark = p.theme == Theme::Dark;
-        let c = p.theme.menu_colors();
-        let bg = if dark {
-            rgb(29, 29, 29)
-        } else {
-            rgb(245, 245, 245)
-        };
+        let colors = skin::Colors::new(p.theme);
+        let c = colors.menu;
+        let bg = colors.background;
         let bounds = area(0, 0, width, HEIGHT);
         self.fill(bounds, c.border, c.border, 0);
         self.fill(area(1, 1, width - 1, HEIGHT - 1), bg, bg, 0);
@@ -385,12 +251,7 @@ pub(super) fn paint(hwnd: HWND, p: &mut Popup) {
         if !front.is_null() {
             let b = client(hwnd);
             let dc = p.buffer.target(front, b.right, b.bottom);
-            let saved = SaveDC(dc);
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SetBkMode(dc, TRANSPARENT as i32);
-            Canvas { dc, p }.scene(p.width);
-            RestoreDC(dc, saved);
+            skin::paint(dc, || Canvas { dc, p }.scene(p.width));
             if front != dc {
                 BitBlt(front, 0, 0, b.right, b.bottom, dc, 0, 0, SRCCOPY);
             }

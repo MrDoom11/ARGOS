@@ -27,13 +27,19 @@ mod gui;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
+mod intel;
+#[cfg(windows)]
 mod kernel_trace;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod nvml;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+mod recording;
 #[cfg(windows)]
 mod storage;
 #[cfg(windows)]

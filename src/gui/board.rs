@@ -175,7 +175,7 @@ impl DropdownHotkey {
         (supported && !reserved).then_some(Self { modifiers, key })
     }
 
-    fn decode(text: &str) -> Option<Self> {
+    pub(super) fn decode(text: &str) -> Option<Self> {
         let (modifiers, key) = text.split_once(',')?;
         Self::new(modifiers.trim().parse().ok()?, key.trim().parse().ok()?)
     }
@@ -1178,6 +1178,7 @@ fn is_persistent_gpu_id(id: &str) -> bool {
         && id
             .strip_prefix("nvidia:")
             .or_else(|| id.strip_prefix("radeon:"))
+            .or_else(|| id.strip_prefix("intel:"))
             .is_some_and(|value| !value.is_empty())
 }
 
@@ -1542,6 +1543,24 @@ mod tests {
             let text = format!("{legacy}window={invalid}\n");
             assert_eq!(Board::decode(&text).unwrap().window_bounds, None);
         }
+    }
+
+    #[test]
+    fn intel_and_power_sensors_persist_by_identity_and_key() {
+        use crate::watch::{BATTERY_INDICES, CHARGER_INDICES};
+        let mut board = Board::new([]);
+        let id = r"intel:pnp:PCI\VEN_8086&DEV_56A0\3&ABC&0&01";
+        board.gpu_ids = vec![id.into()];
+        let intel = board.register_gpu_sensor(id, true, 5);
+        board.toggle(intel, 0);
+        board.toggle(BATTERY_INDICES.start + 3, 0);
+        board.toggle(CHARGER_INDICES.start + 3, 0);
+        let encoded = board.encode();
+        assert!(encoded.contains("battery-power") && encoded.contains("charger-power"));
+        let restored = Board::decode(&encoded).unwrap();
+        assert_eq!(restored.gpu_ids, [id]);
+        assert_eq!(restored.gpu_sensor(restored.panels[0][0]), Some((id, 5)));
+        assert_eq!(restored, board);
     }
 
     #[test]

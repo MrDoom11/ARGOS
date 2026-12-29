@@ -13,21 +13,57 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
+    EVENT_TRACE_CONTROL_UPDATE, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0,
+    EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::core::GUID;
 
 const LOST_EVENT: GUID = GUID::from_u128(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
 const NAME_CAPACITY: usize = 64;
 
+// Same raw timestamp domain as the system loggers (ClientContext = 1).
+pub(crate) fn counter() -> i64 {
+    let mut tick = 0;
+    unsafe {
+        QueryPerformanceCounter(&mut tick);
+    }
+    tick
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraceError {
+    pub stage: &'static str,
+    pub code: Option<u32>,
+}
+
+impl TraceError {
+    fn at(stage: &'static str, error: io::Error) -> Self {
+        Self {
+            stage,
+            code: error.raw_os_error().map(|n| n as u32),
+        }
+    }
+}
+
+impl std::fmt::Display for TraceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.stage)?;
+        if let Some(n) = self.code {
+            write!(f, " · Win32 {n}")?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Trace {
     trace: PROCESSTRACE_HANDLE,
     session: Option<Session>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<u32>>,
     loss: Arc<AtomicBool>,
 }
 
@@ -37,7 +73,7 @@ impl Trace {
         id: GUID,
         flags: u32,
         callback: F,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, TraceError> {
         let session = Session::start(name, id, flags)?;
         let loss = Arc::new(AtomicBool::new(false));
         let context = Context {
@@ -47,15 +83,19 @@ impl Trace {
         let (startup, ready) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("argos-kernel-etw".into())
-            .spawn(move || consume(name, context, startup))?;
+            .spawn(move || consume(name, context, startup))
+            .map_err(|e| TraceError::at("thread ETW", e))?;
         let trace = match ready.recv() {
             Ok(Ok(trace)) => trace,
             result => {
                 let _ = worker.join();
-                return Err(result
-                    .ok()
-                    .and_then(Result::err)
-                    .unwrap_or_else(|| io::Error::other("falha ao iniciar a leitura de eventos")));
+                return Err(match result {
+                    Ok(Err(e)) => TraceError::at("OpenTraceW", e),
+                    _ => TraceError {
+                        stage: "thread ETW",
+                        code: None,
+                    },
+                });
             }
         };
         Ok(Self {
@@ -70,6 +110,34 @@ impl Trace {
         self.worker
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub(crate) fn stopped(mut self) -> TraceError {
+        debug_assert!(!self.is_running());
+        let code = self.worker.take().and_then(|w| w.join().ok());
+        TraceError {
+            stage: "ProcessTrace encerrado",
+            code,
+        }
+    }
+
+    // Update just this system logger. Retain real-time consumption and
+    // specify every provider to keep, including ones already active.
+    pub(crate) fn set_flags(&self, flags: u32) -> Result<(), TraceError> {
+        let session = self.session.as_ref().expect("sessão ETW");
+        let mut props = SessionProperties::new(session.id, flags);
+        props.native.BufferSize = 0;
+        props.native.FlushTimer = 0;
+        props.native.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        let code = unsafe {
+            ControlTraceW(
+                session.handle,
+                null(),
+                &raw mut props.native,
+                EVENT_TRACE_CONTROL_UPDATE,
+            )
+        };
+        status("ControlTraceW UPDATE", code)
     }
 
     pub(crate) fn take_loss(&self) -> bool {
@@ -115,27 +183,31 @@ impl SessionProperties {
 
 struct Session {
     handle: CONTROLTRACE_HANDLE,
+    id: GUID,
     _marker: OwnedHandle,
 }
 
 impl Session {
-    fn start(label: &str, id: GUID, flags: u32) -> io::Result<Self> {
+    fn start(label: &str, id: GUID, flags: u32) -> Result<Self, TraceError> {
         let name = session_name(label);
         // The marker lives as long as the owner, including while stopping the session.
-        let marker = acquire_marker(label)?;
+        let marker = acquire_marker(label).map_err(|e| TraceError::at("CreateEventW", e))?;
         let mut handle = CONTROLTRACE_HANDLE::default();
         let mut result = start_session(&mut handle, &name, id, flags);
         if result == ERROR_ALREADY_EXISTS {
             // With exclusive ownership of the marker, this named session was left by ARGOS.
             let stopped = stop_session(CONTROLTRACE_HANDLE::default(), name.as_ptr());
             if !matches!(stopped, ERROR_WMI_INSTANCE_NOT_FOUND | ERROR_MORE_DATA) {
-                status(stopped)?;
+                status("ControlTraceW STOP", stopped)?;
             }
             result = start_session(&mut handle, &name, id, flags);
+            status("StartTraceW após limpeza", result)?;
+        } else {
+            status("StartTraceW", result)?;
         }
-        status(result)?;
         Ok(Self {
             handle,
+            id,
             _marker: marker,
         })
     }
@@ -202,12 +274,16 @@ fn consume<F: FnMut(&Event<'_>)>(
     label: &str,
     mut context: Context<F>,
     ready: SyncSender<io::Result<PROCESSTRACE_HANDLE>>,
-) {
+) -> u32 {
     let mut name = session_name(label);
     let mut logfile = EVENT_TRACE_LOGFILEW {
         LoggerName: name.as_mut_ptr(),
         Anonymous1: EVENT_TRACE_LOGFILEW_0 {
-            ProcessTraceMode: PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_REAL_TIME,
+            // ClientContext = 1. Retain QPC ticks to group delayed transfers by
+            // event time rather than the instant ProcessTrace delivers a buffer.
+            ProcessTraceMode: PROCESS_TRACE_MODE_EVENT_RECORD
+                | PROCESS_TRACE_MODE_REAL_TIME
+                | PROCESS_TRACE_MODE_RAW_TIMESTAMP,
         },
         Anonymous2: EVENT_TRACE_LOGFILEW_1 {
             EventRecordCallback: Some(on_event::<F>),
@@ -217,15 +293,16 @@ fn consume<F: FnMut(&Event<'_>)>(
     };
     let trace = unsafe { OpenTraceW(&mut logfile) };
     if trace.Value == usize::MAX as u64 {
-        let _ = ready.send(Err(io::Error::last_os_error()));
-        return;
+        let error = unsafe { GetLastError() };
+        let _ = ready.send(Err(io::Error::from_raw_os_error(error as i32)));
+        return error;
     }
     if ready.send(Ok(trace)).is_err() {
         unsafe { CloseTrace(trace) };
-        return;
+        return ERROR_SUCCESS;
     }
     // The callback context stays at a stable address until ProcessTrace returns.
-    unsafe { ProcessTrace(&trace, 1, null(), null()) };
+    unsafe { ProcessTrace(&trace, 1, null(), null()) }
 }
 
 unsafe extern "system" fn on_event<F: FnMut(&Event<'_>)>(record: *mut EVENT_RECORD) {
@@ -262,10 +339,13 @@ pub(crate) fn same_provider(left: &GUID, right: &GUID) -> bool {
         && left.data4 == right.data4
 }
 
-fn status(code: u32) -> io::Result<()> {
+fn status(stage: &'static str, code: u32) -> Result<(), TraceError> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(io::Error::from_raw_os_error(code as i32))
+        Err(TraceError {
+            stage,
+            code: Some(code),
+        })
     }
 }

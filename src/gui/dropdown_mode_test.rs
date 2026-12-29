@@ -191,7 +191,7 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
     state
         .borrow_mut()
         .updater
-        .complete_manual_check_for_test(semver::Version::new(0, 3, 99));
+        .complete_check_for_test(true, Ok(Some(semver::Version::new(0, 3, 99))));
     let menu = Menu::new().unwrap();
     state.borrow_mut().open_menu = Some(Rc::new(OpenMenu {
         root: menu.0,
@@ -231,7 +231,7 @@ fn hotkey_and_relaunch_reveal_the_panel_without_taking_focus() {
         let dc = surface
             .target(null_mut(), width(bounds), height(bounds))
             .unwrap();
-        app.paint_update_notice(dc, bounds, "");
+        app.paint_panel_notice(dc, bounds, "");
         assert_eq!(
             unsafe { GetPixel(dc, width(bounds) / 2, height(bounds) / 2) },
             app.board.appearance.theme.menu_colors().background,
@@ -598,7 +598,8 @@ fn update_actions_remain_available_from_the_main_menu() {
     assert!(has_direct_command(failed.0, UPDATE_CHECK_DETAILS));
 
     let version = semver::Version::new(0, 4, 1);
-    app.updater.complete_manual_check_for_test(version.clone());
+    app.updater
+        .complete_check_for_test(true, Ok(Some(version.clone())));
     let checking = menu(&app);
     assert!(!has_direct_command(checking.0, UPDATE_CHECK));
     assert!(find_submenu(checking.0, "Atualizações").is_none());

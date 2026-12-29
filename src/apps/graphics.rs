@@ -128,6 +128,17 @@ impl Values {
             return;
         };
         let usage = &mut apps.apps[id].usage[resource as usize];
+        if let Some(row) = apps.recording.as_mut().and_then(|rows| rows.get_mut(&pid)) {
+            let level = &mut row.usage[resource as usize];
+            match (resource, engine) {
+                (Vram, None) => {
+                    *level.get_or_insert(0.0) += value / MIB;
+                    row.adapters.push((adapter, physical, value / MIB));
+                }
+                (Gpu, Some(_)) => *level = Some(level.unwrap_or(0.0).max(value).min(100.0)),
+                _ => {}
+            }
+        }
         match (resource, engine) {
             (Vram, None) => *usage += value / MIB,
             (Gpu, Some(node)) => {
@@ -176,6 +187,10 @@ mod tests {
         let mut apps = Applications::default();
         let app = apps.register(1, "Browser.exe".into());
         apps.register(2, "browser.exe".into());
+        apps.recording = Some(HashMap::from([
+            (1, Default::default()),
+            (2, Default::default()),
+        ]));
         let mut values = Values::default();
         for (pid, gpu, node, load) in [
             (1, 1, 2, 20.),
@@ -194,6 +209,16 @@ mod tests {
         values.record(&mut apps, Vram, "pid_1_luid_0x0_0x1_phys_0", 20.0 * MIB);
         assert_eq!(apps.apps[app].usage[Gpu as usize], 45.0);
         assert_eq!(apps.apps[app].usage[Vram as usize], 120.0);
+        let rows = apps.recording.as_ref().unwrap();
+        assert_eq!(rows[&1].usage[Gpu as usize], Some(40.));
+        assert_eq!(rows[&2].usage[Gpu as usize], Some(25.));
+        assert_eq!(rows[&1].usage[Vram as usize], Some(20.));
+        assert_eq!(rows[&2].usage[Vram as usize], Some(100.));
+        assert_eq!(rows[&1].adapters, [(1, 0, 20.)]);
+        values.record(&mut apps, Vram, "pid_1_luid_0x0_0x2_phys_0", 5.0 * MIB);
+        let row = &apps.recording.as_ref().unwrap()[&1];
+        assert_eq!(row.adapters, [(1, 0, 20.), (2, 0, 5.)]);
+        assert_eq!(row.usage[Vram as usize], Some(25.));
         assert!(parse("pid_1_luid_0x0_0x1_phys_0#1").is_none());
     }
 }

@@ -1,6 +1,5 @@
 use super::{Failure, Packet, Transport};
-use crate::kernel_trace::{Event, Trace, same_provider};
-use std::io;
+use crate::kernel_trace::{Event, Trace, TraceError, same_provider};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NO_SYSTEM_RESOURCES, ERROR_PRIVILEGE_NOT_HELD,
@@ -12,24 +11,25 @@ use windows_sys::core::GUID;
 
 const SESSION_NAME: &str = "ARGOS-Network-d4d4efeb-5a91-4eae-a78d-2ac4c6a96ad6";
 
-pub(super) fn start(mut callback: impl FnMut(Packet) + Send + 'static) -> Result<Trace, Failure> {
+pub(super) fn start(
+    mut callback: impl FnMut(i64, Packet) + Send + 'static,
+) -> Result<Trace, TraceError> {
     Trace::open(
         SESSION_NAME,
         GUID::from_u128(0xd4d4efeb_5a91_4eae_a78d_2ac4c6a96ad6),
         EVENT_TRACE_FLAG_NETWORK_TCPIP,
         move |event| {
             if let Some((packet, _)) = network_event(event) {
-                callback(packet);
+                callback(event.header.TimeStamp, packet);
             }
         },
     )
-    .map_err(start_error)
 }
 
-fn start_error(error: io::Error) -> Failure {
-    match error.raw_os_error().map(|code| code as u32) {
+pub(super) fn trace_failure(error: TraceError) -> Failure {
+    match error.code {
         Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD) => Failure::PermissionDenied(
-            "A captura de rede requer permissão do Windows. Abra o ARGOS como administrador",
+            "Windows negou acesso à descoberta de ping por ETW. Nova tentativa automática",
         ),
         Some(ERROR_ALREADY_EXISTS) => {
             Failure::Other("Outra instância do ARGOS já está capturando a rede".into())
@@ -37,9 +37,7 @@ fn start_error(error: io::Error) -> Failure {
         Some(ERROR_NO_SYSTEM_RESOURCES) => {
             Failure::Other("O Windows atingiu o limite de sessões de captura".into())
         }
-        _ => Failure::Other(format!(
-            "Não foi possível iniciar a captura de rede: {error}"
-        )),
+        _ => Failure::Other(format!("Falha na descoberta de ping por ETW ({error})")),
     }
 }
 
@@ -113,10 +111,22 @@ mod tests {
     #[test]
     fn startup_only_flags_windows_permission_errors_as_requiring_admin() {
         for code in [ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD] {
-            assert!(start_error(io::Error::from_raw_os_error(code as i32)).requires_admin());
+            assert!(
+                trace_failure(TraceError {
+                    stage: "StartTraceW",
+                    code: Some(code)
+                })
+                .requires_admin()
+            );
         }
         for code in [ERROR_ALREADY_EXISTS, ERROR_NO_SYSTEM_RESOURCES] {
-            assert!(!start_error(io::Error::from_raw_os_error(code as i32)).requires_admin());
+            assert!(
+                !trace_failure(TraceError {
+                    stage: "StartTraceW",
+                    code: Some(code)
+                })
+                .requires_admin()
+            );
         }
     }
 

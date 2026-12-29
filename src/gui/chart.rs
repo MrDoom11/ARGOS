@@ -170,11 +170,14 @@ pub(super) fn paint(
         paint_display(dc, rect, dpi, &views, style);
         return;
     }
-    let scale = if let Some(ceiling) = axis_ceiling {
+    let mut scale = if let Some(ceiling) = axis_ceiling {
         Scale::fixed([ceiling].into_iter())
     } else {
         Scale::fixed(series.iter().map(|(metric, _, _, _)| metric.axis_max))
     };
+    if views.iter().any(|v| v.metric.signed_battery_flow()) {
+        scale.low = -scale.high;
+    }
     let left = rect.left + px(3);
     let right = rect.right - px(3);
     let legend_row = px(if height < px(100) { 12 } else { 15 });
@@ -235,7 +238,15 @@ pub(super) fn paint(
     };
     let bottom = rect.bottom - px(2);
     fonts.detail[font_variant].select(dc);
-    let gutter = (text_width(dc, &axis_text(scale.high)) + px(5)).min(width / 2);
+    let gutter = (text_width(
+        dc,
+        &axis_text(if scale.low < 0. {
+            scale.low
+        } else {
+            scale.high
+        }),
+    ) + px(5))
+    .min(width / 2);
     let plot = RECT {
         left: left + gutter,
         top: legend_bottom + px(1),
@@ -665,13 +676,19 @@ fn paint_display(dc: HDC, rect: RECT, dpi: u32, views: &[SeriesView<'_>], style:
         if let Some(v) = value
             && view.metric.axis_max > 0.0
         {
-            let portion = (v / view.metric.axis_max).clamp(0.0, 1.0);
-            let filled = (f64::from(width) * portion).round() as i32;
-            if filled > 0 {
+            let (origin, span) = if view.metric.signed_battery_flow() {
+                (left + width / 2, width / 2)
+            } else {
+                (left, width)
+            };
+            let portion = (v / view.metric.axis_max).clamp(-1.0, 1.0);
+            let tip = (origin + (f64::from(span) * portion).round() as i32).clamp(left, right);
+            if tip != origin {
                 fill(
                     dc,
                     RECT {
-                        right: left + filled,
+                        left: tip.min(origin),
+                        right: tip.max(origin),
                         ..track
                     },
                     color,
@@ -1058,7 +1075,7 @@ fn current_label(view: &SeriesView<'_>, compact: bool, scale: Scale) -> String {
 fn compact_name(name: &str) -> &str {
     match name {
         "RAM por app" => "RAM",
-        "VRAM por app" => "VRAM",
+        "VRAM atribuída por app" => "VRAM atribuída",
         "CPU por app" => "CPU",
         "GPU por app" => "GPU",
         "Disco por app" => "Disco",
@@ -1086,6 +1103,9 @@ fn compact_name(name: &str) -> &str {
         "Codificação de vídeo da GPU (Radeon)" => "Encode AMD",
         "Decodificação de vídeo da GPU (Radeon)" => "Decode AMD",
         "Uso do motor de vídeo da GPU (Radeon)" => "Vídeo AMD",
+        "Codificação de vídeo da GPU (Intel)" => "Encode Intel",
+        "Decodificação de vídeo da GPU (Intel)" => "Decode Intel",
+        "Uso do motor de vídeo da GPU (Intel)" => "Vídeo Intel",
         "Ocupação de warps nos SMs" => "Ocup. warps",
         "FPS do aplicativo" => "FPS do app",
         "Intervalo entre quadros (pico)" => "Quadro pico",
@@ -1370,7 +1390,7 @@ fn draw_trace(
     draw_segment(dc, &segment, weight);
 }
 
-fn draw_segment(dc: HDC, segment: &[POINT], radius: i32) {
+pub(super) fn draw_segment(dc: HDC, segment: &[POINT], radius: i32) {
     unsafe {
         match segment {
             [] => (),
@@ -1390,7 +1410,7 @@ fn draw_segment(dc: HDC, segment: &[POINT], radius: i32) {
     }
 }
 
-fn fill(dc: HDC, bounds: RECT, color: COLORREF) {
+pub(super) fn fill(dc: HDC, bounds: RECT, color: COLORREF) {
     // The stock DC brush is retained by Windows.
     unsafe {
         let brush = GetStockObject(DC_BRUSH);

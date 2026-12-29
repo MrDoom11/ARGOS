@@ -3,6 +3,7 @@ mod graphics;
 mod io;
 mod process;
 
+use crate::recording::{Batch, Process, Processes, Producer};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -63,7 +64,8 @@ struct Applications {
     by_name: HashMap<String, usize>,
     apps: Vec<App>,
     pids: HashMap<u32, usize>,
-    threads: HashMap<u32, usize>,
+    threads: HashMap<u32, u32>,
+    recording: Option<HashMap<u32, Process>>,
 }
 
 impl Applications {
@@ -129,6 +131,14 @@ struct Sampler {
 }
 
 impl Sampler {
+    fn standby(&mut self) {
+        self.io.pause();
+        *self = Self {
+            io: std::mem::take(&mut self.io),
+            ..Self::default()
+        };
+    }
+
     fn reconfigure(&mut self, old: u8, mask: u8) {
         if mask == 0 {
             *self = Self::default();
@@ -143,38 +153,41 @@ impl Sampler {
             self.processes.reset_cpu();
         }
         self.graphics.retain(mask);
-        if (old ^ mask) & (Disk.bit() | Network.bit()) != 0 {
-            self.io = io::Sampler::default();
-            self.latest[Disk as usize] = None;
-            self.latest[Network as usize] = None;
-        }
+        self.io.configure(mask & (Disk.bit() | Network.bit()));
     }
 
-    fn sample(&mut self, mask: u8) {
+    fn sample(&mut self, mask: u8, recording: Option<&Producer>) {
         let at = Instant::now();
-        let io_mask = mask & (Disk.bit() | Network.bit());
-        let batch = match self.io.poll(io_mask, at) {
-            Some(Err(status)) => {
-                for resource in [Disk, Network] {
-                    if mask & resource.bit() != 0 {
-                        self.latest[resource as usize] = Some(Sample {
-                            at,
-                            ranking: status.clone(),
-                        });
-                    }
+        let requested = mask & (Disk.bit() | Network.bit());
+        let prior = self.io.active;
+        let batch = self.io.poll(requested, at, recording.is_some());
+        let io_mask = self.io.active;
+        let io_error = self.io.problem(at).map(|(failed, state, detail)| {
+            for resource in [Disk, Network] {
+                if failed & resource.bit() != 0 {
+                    self.latest[resource as usize] = Some(Sample {
+                        at,
+                        ranking: state.clone(),
+                    });
                 }
-                None
             }
-            Some(Ok(batch)) => Some(batch),
-            None => None,
-        };
-        if mask == io_mask {
+            (failed, detail)
+        });
+        for resource in [Disk, Network] {
+            if io_mask & !prior & resource.bit() != 0 {
+                self.latest[resource as usize] = Some(Sample {
+                    at,
+                    ranking: Ranking::Pending,
+                });
+            }
+        }
+        if mask == requested {
             // An empty ETW window is a valid idle reading. It does not need
             // a process snapshot or a scan of the system thread table.
             let Some(batch) = &batch else { return };
             if batch.is_empty() {
                 for resource in [Disk, Network] {
-                    if mask & resource.bit() != 0 {
+                    if io_mask & resource.bit() != 0 {
                         self.latest[resource as usize] = Some(Sample {
                             at,
                             ranking: Ranking::Ready(Arc::default()),
@@ -184,13 +197,18 @@ impl Sampler {
                 return;
             }
         }
-        let Some((mut applications, cpu_ready)) = self.processes.read(
-            at,
+        let Some((mut applications, cpu_ready, snapshot)) = self.processes.read(
             mask & Cpu.bit() != 0,
             batch.as_ref().map(io::Batch::disk_threads),
+            recording.is_some(),
         ) else {
+            if let Some(output) = recording {
+                output.send(Batch::Missing(at));
+            }
             for resource in RESOURCES {
-                if mask & resource.bit() != 0 && (io_mask & resource.bit() == 0 || batch.is_some())
+                if mask & resource.bit() != 0
+                    && (requested & resource.bit() == 0
+                        || (io_mask & resource.bit() != 0 && batch.is_some()))
                 {
                     self.latest[resource as usize] = Some(Sample {
                         at,
@@ -217,17 +235,40 @@ impl Sampler {
             );
         }
         self.graphics.sample(mask, &mut applications, &mut store);
+        let network_span = batch
+            .as_ref()
+            .filter(|_| io_mask & Network.bit() != 0)
+            .and_then(io::Batch::network_span);
+        let network_delay = batch.as_ref().map(|b| b.delay).unwrap_or_default();
         if let Some(batch) = batch {
             batch.apply(io_mask, &mut applications, &mut store);
+        }
+        if let (Some(output), Some(rows)) = (recording, applications.recording) {
+            let rankings = std::array::from_fn(|i| {
+                self.latest[i]
+                    .as_ref()
+                    .filter(|s| s.at == at)
+                    .map(|s| s.ranking.clone())
+            });
+            output.send(Batch::Processes(Box::new(Processes {
+                at: snapshot,
+                network_span,
+                network_delay,
+                io_error,
+                rows,
+                rankings,
+            })));
         }
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Settings {
     mask: u8,
+    standby: bool,
     interval: Duration,
     generation: u64,
+    recording: Option<Producer>,
 }
 
 struct Worker {
@@ -267,7 +308,19 @@ impl Worker {
                         // Do not skip a disable/re-enable between two samples.
                         // Clear that source's baseline, even if the final mask is identical.
                         for next in std::iter::once(next).chain(receiver.try_iter()) {
-                            sampler.reconfigure(config.mask, next.mask);
+                            if next.recording != config.recording
+                                && let Some(output) = &next.recording
+                            {
+                                output.send(Batch::Context(
+                                    "ETW por aplicativo",
+                                    sampler.io.begin_log(),
+                                ));
+                            }
+                            if next.standby {
+                                sampler.standby();
+                            } else {
+                                sampler.reconfigure(config.mask, next.mask);
+                            }
                             config = next;
                         }
                         if config.mask == 0 {
@@ -281,9 +334,9 @@ impl Worker {
                         .min()
                         .unwrap_or(config.interval);
                     deadline = Instant::now() + period;
-                    sampler.sample(config.mask);
+                    sampler.sample(config.mask, config.recording.as_ref());
                     if let Ok(mut slot) = output.lock() {
-                        *slot = Some((config, sampler.latest.clone()));
+                        *slot = Some((config.clone(), sampler.latest.clone()));
                     }
                     consumer.unpark();
                     if deadline <= Instant::now() {
@@ -308,24 +361,43 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
-    // Rankings have no history. Stop querying processes and ETW while the UI
-    // is hidden, allowing a short grace period for dropdown animations.
+    pub(crate) fn prepare(&mut self, mask: u8, interval: Duration) {
+        self.poll(mask & (Disk.bit() | Network.bit()), interval);
+    }
+
+    // Only an explicit recording keeps the process sampler alive while hidden.
+    pub(crate) fn record(&mut self, interval: Duration, output: &Producer) -> bool {
+        let mask = RESOURCES.iter().fold(0, |mask, r| mask | r.bit());
+        self.configure(mask, interval, Some(output), false)
+    }
+
     pub(crate) fn poll_on_demand(&mut self, mask: u8, interval: Duration, idle: Duration) -> bool {
-        self.poll(
-            if idle >= Duration::from_secs(3) {
-                0
-            } else {
-                mask
-            },
-            interval,
-        )
+        if idle >= Duration::from_secs(3) {
+            let standby = mask & (Disk.bit() | Network.bit()) != 0 && self.worker.is_some();
+            self.configure(0, interval, None, standby)
+        } else {
+            self.poll(mask, interval)
+        }
     }
 
     fn poll(&mut self, mask: u8, interval: Duration) -> bool {
-        if mask == 0 && self.config.mask == 0 {
+        self.configure(mask, interval, None, false)
+    }
+
+    fn configure(
+        &mut self,
+        mask: u8,
+        interval: Duration,
+        recording: Option<&Producer>,
+        standby: bool,
+    ) -> bool {
+        if mask == 0 && self.config.mask == 0 && self.config.standby == standby {
             return false;
         }
-        let changed = self.config.mask != mask || self.config.interval != interval;
+        let changed = self.config.mask != mask
+            || self.config.standby != standby
+            || self.config.interval != interval
+            || self.config.recording.as_ref() != recording;
         if changed {
             for resource in RESOURCES {
                 if (self.config.mask ^ mask) & resource.bit() != 0 {
@@ -334,8 +406,10 @@ impl Monitor {
             }
             self.config = Settings {
                 mask,
+                standby,
                 interval,
                 generation: self.config.generation.wrapping_add(1),
+                recording: recording.cloned(),
             };
             if mask != 0 && self.worker.is_none() {
                 self.worker = Worker::start();
@@ -343,9 +417,12 @@ impl Monitor {
             if self
                 .worker
                 .as_ref()
-                .is_none_or(|w| w.settings.send(self.config).is_err())
+                .is_none_or(|w| w.settings.send(self.config.clone()).is_err())
                 && mask != 0
             {
+                if let Some(output) = recording {
+                    output.send(Batch::Missing(Instant::now()));
+                }
                 for resource in RESOURCES {
                     if mask & resource.bit() != 0 {
                         self.latest[resource as usize] = Some(Sample {
@@ -445,12 +522,12 @@ mod tests {
         let interval = Duration::from_millis(100);
         let mask = Cpu.bit() | Ram.bit();
         let mut sampler = Sampler::default();
-        sampler.sample(mask);
+        sampler.sample(mask, None);
         sampler.reconfigure(mask, Ram.bit());
         assert!(sampler.latest[Cpu as usize].is_none());
         assert!(sampler.latest[Ram as usize].is_some());
         sampler.reconfigure(Ram.bit(), mask);
-        sampler.sample(mask);
+        sampler.sample(mask, None);
         assert!(matches!(
             sampler.latest[Cpu as usize].as_ref().unwrap().ranking,
             Ranking::Pending
@@ -460,14 +537,18 @@ mod tests {
         let (settings, receiver) = mpsc::channel();
         let old = Settings {
             mask,
+            standby: false,
             interval,
             generation: 1,
+            recording: None,
         };
         let mut monitor = Monitor {
             config: Settings {
                 mask: Ram.bit(),
+                standby: false,
                 interval,
                 generation: 2,
+                recording: None,
             },
             worker: Some(Worker {
                 settings,
@@ -490,6 +571,32 @@ mod tests {
         for r in [Disk, Network] {
             assert_eq!(r.interval(interval), Duration::from_secs(1));
         }
+    }
+
+    #[test]
+    fn only_enabled_io_sensors_request_standby_while_hidden() {
+        let mut monitor = Monitor::default();
+        let interval = Duration::from_millis(200);
+        monitor.prepare(Ram.bit() | Cpu.bit(), interval);
+        assert!(monitor.worker.is_none());
+        let (settings, receiver) = mpsc::channel();
+        monitor.worker = Some(Worker {
+            settings,
+            results: Arc::new(Mutex::new(None)),
+            handle: thread::spawn(|| ()),
+        });
+        let mask = Network.bit() | Cpu.bit();
+        monitor.prepare(mask, interval);
+        assert_eq!(receiver.try_recv().unwrap().mask, Network.bit());
+        assert!(monitor.poll_on_demand(mask, interval, Duration::from_secs(3)));
+        let idle = receiver.try_recv().unwrap();
+        assert_eq!(idle.mask, 0);
+        assert!(idle.standby);
+        assert!(!monitor.poll_on_demand(mask, interval, Duration::from_secs(4)));
+        assert!(monitor.poll_on_demand(0, interval, Duration::ZERO));
+        let disabled = receiver.try_recv().unwrap();
+        assert!(!disabled.standby);
+        assert_eq!(disabled.mask, 0);
     }
 
     #[test]
@@ -529,7 +636,7 @@ mod tests {
         let mut cost = Duration::ZERO;
         for i in 0..21 {
             let start = Instant::now();
-            sampler.sample(63);
+            sampler.sample(63, None);
             cost += start.elapsed();
             if i % 5 == 0 {
                 for r in RESOURCES {

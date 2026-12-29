@@ -14,6 +14,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const MAX_PROCESSES: usize = 32;
 const IMAGE_PATH_CAPACITY: usize = 32_768;
 
+pub(super) fn session_locked() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+        WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    let mut data = std::ptr::null_mut();
+    let mut bytes = 0;
+    // The API owns the returned allocation. Only level 1 exposes SessionFlags.
+    // Unknown state must never be inferred from the name of the foreground app.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut data,
+            &mut bytes,
+        ) == 0
+            || data.is_null()
+        {
+            return false;
+        }
+        let info = data.cast::<WTSINFOEXW>();
+        let locked = bytes as usize >= size_of::<WTSINFOEXW>()
+            && (*info).Level == 1
+            && (*info).Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        WTSFreeMemory(data.cast());
+        locked
+    }
+}
+
 pub(crate) struct Process {
     pub(crate) pid: u32,
     pub(crate) name: String,
